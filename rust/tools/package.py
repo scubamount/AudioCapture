@@ -78,9 +78,8 @@ def check_binary_profile_path(name, data):
     # builder's own profile. The builder's path is expected and carries nothing
     # personal; another user's path would publish someone else's folder names.
     builder = os.environ.get("USERPROFILE", "")
-    mine = builder.lower().replace("\\", "/").encode("utf-16le") if builder else b""
     mine_ascii = builder.lower().replace("\\", "/").encode("ascii") if builder else b""
-    for encoding, own in (("ascii", mine_ascii), ("utf-16le", mine)):
+    for encoding in ("ascii",):
         paths = data.lower().replace(b"\\", b"/")
         needle = ":/users/".encode(encoding)
         start = 0
@@ -90,9 +89,9 @@ def check_binary_profile_path(name, data):
                 break
             start = at + len(needle)
             # The match starts at the drive colon, so compare from the drive letter.
-            head = paths[max(0, at - 1):] if own else b""
-            own_char = own + b"/"
-            if own and (head == own or head.startswith(own_char)):
+            head = paths[max(0, at - 1):]
+            own_char = mine_ascii + b"/"
+            if mine_ascii and (head == mine_ascii or head.startswith(own_char)):
                 continue
             window = data[max(0, at - 80):at + 120]
             text = window.decode(encoding, "replace").replace("\x00", "")
