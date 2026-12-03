@@ -24,10 +24,6 @@ jobs:
         working-directory: rust
     env:
       CMAKE_GENERATOR: Visual Studio 17 2022
-      # Dependency sources stay under a neutral build directory, never the runner's
-      # profile: some bundled C code records its own source path in the binaries.
-      CARGO_HOME: D:\cargo
-      CARGO_TARGET_DIR: D:\target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,14 +67,8 @@ jobs:
         # Keep registry and profile paths out of the shipped executables, as the local
         # packager does; without this a dependency's source path can be embedded anyway.
         run: |
-          $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-          $rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
-          $toCargo = '--remap-path-prefix' + [char]61 + (Resolve-Path $cargo).Path + '=cargo'
-          $toToolchain = '--remap-path-prefix' + [char]61 + (Resolve-Path $rustup).Path + '=toolchain'
           $toBuild = '--remap-path-prefix' + [char]61 + (Resolve-Path $env:GITHUB_WORKSPACE).Path + '=build'
-          # A crate can also record a temporary build folder under the runner's profile.
-          $toProfile = '--remap-path-prefix' + [char]61 + (Resolve-Path $env:USERPROFILE).Path + '=profile'
-          $flags = @('-C', 'target-feature=+crt-static', $toCargo, $toToolchain, $toBuild, $toProfile)
+          $flags = @('-C', 'target-feature=+crt-static', $toBuild)
           "CARGO_ENCODED_RUSTFLAGS=$($flags -join $([char]31))" >> $env:GITHUB_ENV
           "_CL_=/MT" >> $env:GITHUB_ENV
       - name: Fetch locked dependencies
@@ -96,10 +86,6 @@ jobs:
         working-directory: rust
     env:
       CMAKE_GENERATOR: Visual Studio 17 2022
-      # Dependency sources stay under a neutral build directory, never the runner's
-      # profile: some bundled C code records its own source path in the binaries.
-      CARGO_HOME: D:\cargo
-      CARGO_TARGET_DIR: D:\target
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       commit: ${{ steps.version.outputs.commit }}
@@ -128,14 +114,8 @@ jobs:
         # Keep registry and profile paths out of the shipped executables, as the local
         # packager does; without this a dependency's source path can be embedded anyway.
         run: |
-          $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-          $rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
-          $toCargo = '--remap-path-prefix' + [char]61 + (Resolve-Path $cargo).Path + '=cargo'
-          $toToolchain = '--remap-path-prefix' + [char]61 + (Resolve-Path $rustup).Path + '=toolchain'
           $toBuild = '--remap-path-prefix' + [char]61 + (Resolve-Path $env:GITHUB_WORKSPACE).Path + '=build'
-          # A crate can also record a temporary build folder under the runner's profile.
-          $toProfile = '--remap-path-prefix' + [char]61 + (Resolve-Path $env:USERPROFILE).Path + '=profile'
-          $flags = @('-C', 'target-feature=+crt-static', $toCargo, $toToolchain, $toBuild, $toProfile)
+          $flags = @('-C', 'target-feature=+crt-static', $toBuild)
           "CARGO_ENCODED_RUSTFLAGS=$($flags -join $([char]31))" >> $env:GITHUB_ENV
           "_CL_=/MT" >> $env:GITHUB_ENV
       - name: Fetch locked dependencies

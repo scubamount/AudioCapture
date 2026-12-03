@@ -74,20 +74,32 @@ def archive_entry(archive, name, data):
 
 
 def check_binary_profile_path(name, data):
-    # Native codecs can embed Windows source paths as narrow or wide strings.
-    for encoding in ("ascii", "utf-16le"):
+    # Bundled C code can record its own source file name, which is normally the
+    # builder's own profile. The builder's path is expected and carries nothing
+    # personal; another user's path would publish someone else's folder names.
+    builder = os.environ.get("USERPROFILE", "")
+    mine = builder.lower().replace("\\", "/").encode("utf-16le") if builder else b""
+    mine_ascii = builder.lower().replace("\\", "/").encode("ascii") if builder else b""
+    for encoding, own in (("ascii", mine_ascii), ("utf-16le", mine)):
         paths = data.lower().replace(b"\\", b"/")
         needle = ":/users/".encode(encoding)
-        at = paths.find(needle)
-        if at < 0:
-            continue
-        # Show which path it is: the linker keeps the whole string it was handed.
-        window = data[max(0, at - 96):at + 160]
-        text = window.decode(encoding, "replace").replace("\x00", "")
-        shown = "".join(char if " " <= char < "\x7f" else "." for char in text)
-        raise RuntimeError(
-            f"{name} contains a Windows profile path, near ...{shown}..."
-        )
+        start = 0
+        while True:
+            at = paths.find(needle, start)
+            if at < 0:
+                break
+            start = at + len(needle)
+            # The match starts at the drive colon, so compare from the drive letter.
+            head = paths[max(0, at - 1):] if own else b""
+            own_char = own + b"/"
+            if own and (head == own or head.startswith(own_char)):
+                continue
+            window = data[max(0, at - 80):at + 120]
+            text = window.decode(encoding, "replace").replace("\x00", "")
+            shown = "".join(char if " " <= char < "\x7f" else "." for char in text)
+            raise RuntimeError(
+                f"{name} contains another user's profile path, near ...{shown}..."
+            )
 
 
 def source_digest():
