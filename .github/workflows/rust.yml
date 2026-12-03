@@ -87,7 +87,9 @@ jobs:
           $toCargo = '--remap-path-prefix' + [char]61 + (Resolve-Path $cargo).Path + '=cargo'
           $toToolchain = '--remap-path-prefix' + [char]61 + (Resolve-Path $rustup).Path + '=toolchain'
           $toBuild = '--remap-path-prefix' + [char]61 + (Resolve-Path $env:GITHUB_WORKSPACE).Path + '=build'
-          $flags = @('-C', 'target-feature=+crt-static', $toCargo, $toToolchain, $toBuild)
+          # A crate can also record a temporary build folder under the runner's profile.
+          $toProfile = '--remap-path-prefix' + [char]61 + (Resolve-Path $env:USERPROFILE).Path + '=profile'
+          $flags = @('-C', 'target-feature=+crt-static', $toCargo, $toToolchain, $toBuild, $toProfile)
           "CARGO_ENCODED_RUSTFLAGS=$($flags -join $([char]31))" >> $env:GITHUB_ENV
           "_CL_=/MT" >> $env:GITHUB_ENV
       - name: Fetch locked dependencies

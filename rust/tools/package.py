@@ -75,9 +75,19 @@ def archive_entry(archive, name, data):
 
 def check_binary_profile_path(name, data):
     # Native codecs can embed Windows source paths as narrow or wide strings.
-    paths = data.lower().replace(b"\\", b"/")
-    if any(":/users/".encode(encoding) in paths for encoding in ("ascii", "utf-16le")):
-        raise RuntimeError(f"{name} contains a Windows profile path. Build in neutral directories.")
+    for encoding in ("ascii", "utf-16le"):
+        paths = data.lower().replace(b"\\", b"/")
+        needle = ":/users/".encode(encoding)
+        at = paths.find(needle)
+        if at < 0:
+            continue
+        # Show which path it is: the linker keeps the whole string it was handed.
+        window = data[max(0, at - 96):at + 160]
+        text = window.decode(encoding, "replace").replace("\x00", "")
+        shown = "".join(char if " " <= char < "\x7f" else "." for char in text)
+        raise RuntimeError(
+            f"{name} contains a Windows profile path, near ...{shown}..."
+        )
 
 
 def source_digest():
