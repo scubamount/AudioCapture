@@ -90,7 +90,7 @@ jobs:
             '--remap-path-prefix', (Resolve-Path $rustup).Path + '=toolchain',
             '--remap-path-prefix', (Resolve-Path $env:GITHUB_WORKSPACE).Path + '=build'
           )
-          "CARGO_ENCODED_RUSTFLAGS=$($flags -join [char]31)" >> $env:GITHUB_ENV
+          "CARGO_ENCODED_RUSTFLAGS=$($flags -join $([char]31))" >> $env:GITHUB_ENV
           "_CL_=/MT" >> $env:GITHUB_ENV
       - name: Fetch locked dependencies
         run: cargo fetch --locked
