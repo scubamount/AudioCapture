@@ -70,9 +70,9 @@ jobs:
         # Keep registry and profile paths out of the shipped executables, as the local
         # packager does; without this a dependency's source path can be embedded anyway.
         run: |
-          $home = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
           $toBuild = '--remap-path-prefix' + [char]61 + (Resolve-Path $env:GITHUB_WORKSPACE).Path + '=build'
-          $toHome = '--remap-path-prefix' + [char]61 + (Resolve-Path $home).Path + '=cargo'
+          $toHome = '--remap-path-prefix' + [char]61 + (Resolve-Path $cargoHome).Path + '=cargo'
           $flags = @('-C', 'target-feature=+crt-static', $toBuild, $toHome)
           "CARGO_ENCODED_RUSTFLAGS=$($flags -join $([char]31))" >> $env:GITHUB_ENV
           "_CL_=/MT" >> $env:GITHUB_ENV
@@ -122,9 +122,9 @@ jobs:
         # Keep registry and profile paths out of the shipped executables, as the local
         # packager does; without this a dependency's source path can be embedded anyway.
         run: |
-          $home = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
           $toBuild = '--remap-path-prefix' + [char]61 + (Resolve-Path $env:GITHUB_WORKSPACE).Path + '=build'
-          $toHome = '--remap-path-prefix' + [char]61 + (Resolve-Path $home).Path + '=cargo'
+          $toHome = '--remap-path-prefix' + [char]61 + (Resolve-Path $cargoHome).Path + '=cargo'
           $flags = @('-C', 'target-feature=+crt-static', $toBuild, $toHome)
           "CARGO_ENCODED_RUSTFLAGS=$($flags -join $([char]31))" >> $env:GITHUB_ENV
           "_CL_=/MT" >> $env:GITHUB_ENV
