@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 
@@ -100,6 +101,160 @@ fn write_lines(path: &Path, rows: &[Value]) {
         file.write_all(b"\n").unwrap()
     }
 }
+
+fn catchup_rows() -> [Value; 6] {
+    [
+        json!({"sequence":1,"type":"begin","schema":1,"session":"capture","interval":"take","start_frame":48011,"sources":["Mic","System audio","App"]}),
+        json!({"sequence":2,"type":"request","id":"app","source":"App","start_frame":48201,"end_frame":48400}),
+        json!({"sequence":3,"type":"speech","id":"app","source":"App","start_frame":48201,"end_frame":48400,"speaker":null,"text":"App speech."}),
+        json!({"sequence":4,"type":"request","id":"mic","source":"Mic","start_frame":48011,"end_frame":48200}),
+        json!({"sequence":5,"type":"speech","id":"mic","source":"Mic","start_frame":48011,"end_frame":48200,"speaker":null,"text":"Mic speech.","segments":[
+            {"start_frame":48053,"end_frame":48100,"speaker":null,"text":"Mic"},
+            {"start_frame":48101,"end_frame":48181,"speaker":null,"text":" speech."}
+        ]}),
+        json!({"sequence":6,"type":"end","cutoff_frame":48590,"speech_entries":2,"gaps":0,"incomplete":false}),
+    ]
+}
+
+fn fixture_digest(path: &Path) -> String {
+    format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+}
+
+#[test]
+fn catchup_journal_verifies_receipt_and_preserves_absolute_passages() {
+    let f = Fixture::new();
+    let path = f.path("Transcript-catchup.segments.jsonl");
+    write_lines(&path, &catchup_rows());
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800))
+        .unwrap();
+    let digest = fixture_digest(&path);
+    let journal = crate::attribution::catchup_journal(&path, Some(&digest)).unwrap();
+    assert_eq!(journal.id, stable_id("live", &["capture", "take"]));
+    assert_eq!(journal.session, "capture");
+    assert_eq!(journal.interval, "take");
+    assert_eq!((journal.first, journal.end), (48011, 48590));
+    assert_eq!(journal.digest, digest);
+    assert_eq!(journal.labels, ["Mic", "System audio", "App"]);
+    assert!(journal.complete);
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(
+        journal.ended_at,
+        i64::try_from(
+            modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        )
+        .unwrap()
+    );
+    let actual: Vec<_> = journal
+        .turns
+        .iter()
+        .map(|t| (t.ordinal, t.first, t.end, t.text.as_str()))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (0, 48053, 48100, "Mic"),
+            (0, 48101, 48181, " speech."),
+            (2, 48201, 48400, "App speech."),
+        ]
+    );
+
+    let mut rows = catchup_rows();
+    rows[2]["text"] = json!("New speech.");
+    write_lines(&path, &rows);
+    assert!(
+        catchup_journal(&path, Some(&digest))
+            .unwrap_err()
+            .contains("differs from the verified transcript publication")
+    );
+    // A local device path exercises the picker's non-drive-prefix restriction
+    // without opening a network share. Discovery must still read the same file.
+    let canonical = path.canonicalize().unwrap();
+    let device = format!(
+        r"\\.\{}",
+        canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap()
+    );
+    let device = Path::new(&device);
+    assert!(read_index(device, IndexChoice::Manual).is_err());
+    let discovered = catchup_journal(device, None).unwrap();
+    assert_ne!(discovered.digest, digest);
+    assert_eq!(discovered.turns[2].text, "New speech.");
+}
+
+#[test]
+fn catchup_journal_rejects_a_matching_unfinished_index_and_invalid_offsets() {
+    let f = Fixture::new();
+    let path = f.path("Transcript-cutoff.segments.jsonl");
+    let mut rows = catchup_rows();
+    write_lines(&path, &rows[..5]);
+    let digest = fixture_digest(&path);
+    for expected in [None, Some(digest.as_str())] {
+        assert!(
+            catchup_journal(&path, expected)
+                .unwrap_err()
+                .contains("finalized live transcript index")
+        );
+    }
+    rows[5]["cutoff_frame"] = json!(48350);
+    write_lines(&path, &rows);
+    assert!(catchup_journal(&path, None).unwrap_err().contains("cutoff"));
+    rows[5]["cutoff_frame"] = json!(1_u64 << 63);
+    write_lines(&path, &rows);
+    assert!(
+        catchup_journal(&path, None)
+            .unwrap_err()
+            .contains("outside the supported range")
+    );
+}
+
+#[test]
+fn catchup_journal_refuses_an_active_writer_with_or_without_receipt() {
+    let f = Fixture::new();
+    let path = f.path("Transcript-writing.segments.jsonl");
+    write_lines(&path, &catchup_rows());
+    let digest = fixture_digest(&path);
+    let writer = OpenOptions::new().write(true).open(&path).unwrap();
+    for expected in [None, Some(digest.as_str())] {
+        assert!(
+            catchup_journal(&path, expected)
+                .unwrap_err()
+                .contains("Cannot open selected file")
+        );
+    }
+    drop(writer);
+    assert_eq!(
+        catchup_journal(&path, Some(&digest)).unwrap().digest,
+        digest
+    );
+}
+
+#[test]
+fn catchup_journal_retains_partial_source_coverage_after_sealing() {
+    let f = Fixture::new();
+    let path = f.path("Transcript-partial.segments.jsonl");
+    let mut rows = catchup_rows().to_vec();
+    rows[5]["sequence"] = json!(7);
+    rows.insert(
+        5,
+        json!({"sequence":6,"type":"skipped","id":"skipped","source":"App","start_frame":48400,"end_frame":48590}),
+    );
+    write_lines(&path, &rows);
+    let journal = catchup_journal(&path, None).unwrap();
+    assert!(!journal.complete);
+    assert!(
+        journal
+            .turns
+            .iter()
+            .any(|t| t.ordinal == 2 && t.text == "App speech.")
+    );
+}
+
 fn turn<'a>(session: &'a Session, text: &str) -> &'a Turn {
     session.turns.iter().find(|t| t.raw_text == text).unwrap()
 }

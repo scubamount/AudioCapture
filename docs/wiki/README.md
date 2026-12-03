@@ -13,12 +13,13 @@ Audio Capture runs on Windows 11 x64. `audio-capture.exe` owns the window and WA
 | Toolchain and portable ZIP | [Build guide](../../BUILD.md) |
 | Original Win32 recorder | [C++ operator guide](../legacy/README.md) and [C++ build guide](../legacy/BUILD.md) |
 
-## Feature scope in 2.2.1
+## Feature scope in 2.3.0
 
 | Workflow | Shipped behavior |
 | --- | --- |
-| Record | Select one or more programs, system audio, and one microphone. Save to WAV, Opus, MP3, or FLAC. [Recording](recording.md) |
-| Local speech | Import the verified English pack. Transcribe one completed MP4 per approved job. Review timed text through the UI, CLI, or MCP. [Offline MP4](transcription.md#offline-mp4) |
+| Record | Select one or more programs, system audio, and one microphone on **Live audio**. Save to WAV, Opus, MP3, or FLAC. [Recording](recording.md) |
+| Local speech | Import the verified English pack. Transcribe one completed file per approved job. Review timed text through the UI, CLI, or MCP. [Offline MP4](transcription.md#offline-mp4) |
+| Library | Recordings, transcripts, names, and People voice examples share one local SQLite library. Earlier files are brought in automatically. [Library guide](../../rust/README.md#earlier-recordings-and-transcripts) |
 | Endpoint speech | Choose a compatible endpoint for live capture or completed-file batches. Recording and live transcription have independent controls. [Endpoint jobs](transcription.md#transfer-and-local-state) |
 | Speakers and memory | Review speaker labels and names through the separate optional adapter workflow. Export approved transcript entries with revision history. [Speaker workflow](../speaker-workflow.md) |
 

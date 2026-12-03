@@ -292,18 +292,36 @@ pub(super) fn publish(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
 }
 
 fn replace_open_record(from: &Path, to: &Path) -> io::Result<()> {
-    const REPLACE_EXISTING: u32 = 0x1;
-    const POSIX_SEMANTICS: u32 = 0x2;
     let file = OpenOptions::new()
         .access_mode(DELETE)
         .share_mode(FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(from)
         .and_then(check_state_file)?;
-    let name: Vec<_> = to.as_os_str().encode_wide().collect();
+    let (info, size) = rename_info(to);
+    let renamed = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfoEx,
+            info.as_ptr().cast(),
+            size,
+        )
+    };
+    if renamed == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn rename_info(to: &Path) -> (Vec<usize>, u32) {
+    const REPLACE_EXISTING: u32 = 0x1;
+    const POSIX_SEMANTICS: u32 = 0x2;
+    let name = wide(to);
     let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-    let name_bytes = name.len() * size_of::<u16>();
-    let size = (offset + name_bytes).max(size_of::<FILE_RENAME_INFO>());
+    // Win32 takes a terminated path, but FileNameLength counts only its content.
+    let name_bytes = (name.len() - 1) * size_of::<u16>();
+    let size = (offset + size_of_val(name.as_slice())).max(size_of::<FILE_RENAME_INFO>());
     let mut buffer = vec![0_usize; size.div_ceil(size_of::<usize>())];
     let header = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     let value = FILE_RENAME_INFO {
@@ -315,25 +333,15 @@ fn replace_open_record(from: &Path, to: &Path) -> io::Result<()> {
         FileName: [0],
     };
     // The aligned buffer holds the C header and its variable-length filename.
-    let renamed = unsafe {
+    unsafe {
         header.write(value);
         std::ptr::copy_nonoverlapping(
             name.as_ptr(),
             buffer.as_mut_ptr().cast::<u8>().add(offset).cast(),
             name.len(),
         );
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileRenameInfoEx,
-            header.cast(),
-            size as u32,
-        )
-    };
-    if renamed == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
     }
+    (buffer, size as u32)
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -773,6 +781,30 @@ mod tests {
         fs::remove_file(old).unwrap();
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn rename_info_ends_at_the_exact_utf16_destination() {
+        for suffix in ["", "a", "ab", "abc"] {
+            let target = PathBuf::from(format!(r"D:\fixture\🎙{suffix}.json"));
+            let expected = wide(&target);
+            let (info, size) = rename_info(&target);
+            let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+            assert!(
+                size as usize >= offset + size_of_val(expected.as_slice()),
+                "missing filename terminator"
+            );
+            assert!(size as usize <= size_of_val(info.as_slice()));
+            let header = info.as_ptr().cast::<FILE_RENAME_INFO>();
+            unsafe {
+                assert_eq!(
+                    (*header).FileNameLength as usize,
+                    (expected.len() - 1) * size_of::<u16>()
+                );
+                let name = info.as_ptr().cast::<u8>().add(offset).cast::<u16>();
+                assert_eq!(std::slice::from_raw_parts(name, expected.len()), expected);
+            }
+        }
     }
 
     #[test]

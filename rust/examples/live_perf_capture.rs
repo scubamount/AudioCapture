@@ -36,6 +36,7 @@ fn run() -> Result<(), String> {
         separate: true,
         mixed: false,
         skip_silence: false,
+        segment_seconds: 300,
         monitor_only: false,
         monitor: None,
     })?;

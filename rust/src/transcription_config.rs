@@ -2,7 +2,7 @@
 use crate::live_wire::{QUALIFIED_LIVE_GATE, QUALIFIED_LIVE_SPEAKERS};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 pub const VERSION: u32 = 1;
@@ -61,14 +61,53 @@ impl TranscriptionConfig {
     pub fn load_optional_next_to(exe: &Path) -> Result<Option<Self>, String> {
         let mut path = absolute_config_path(exe)?;
         path.set_file_name(FILENAME);
-        match File::open(&path) {
-            Ok(file) => Self::read(&path, file).map(Some),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!(
-                "Cannot open transcription config {}: {e}",
-                path.display()
-            )),
+        Self::load_optional(&path)
+    }
+
+    fn load_optional(path: &Path) -> Result<Option<Self>, String> {
+        crate::prefs::open_optional(path)
+            .map_err(|e| format!("Cannot open transcription config {}: {e}", path.display()))?
+            .map(|file| Self::read(path, file))
+            .transpose()
+    }
+
+    /// The explicitly saved per-user connection; reading settings never opts in to server ASR.
+    pub fn load_shared() -> Result<Option<Self>, String> {
+        Self::load_optional(&crate::library::shared_transcription_path()?)
+    }
+
+    /// GUI field discovery. A broken shared config is an error, not permission to use another
+    /// endpoint. Keep `load_optional_next_to` exact for portable CLI checks.
+    pub fn load_effective_next_to(exe: &Path) -> Result<Option<Self>, String> {
+        match Self::load_shared()? {
+            Some(config) => Ok(Some(config)),
+            None => Self::load_optional_next_to(exe),
         }
+    }
+
+    /// Explicitly import this file. Resolve its relative paths at the source, before moving its
+    /// settings to the stable per-user location. No key value is looked up or serialized.
+    pub fn import_shared(path: &Path) -> Result<Self, String> {
+        Self::load(path)?.persist_shared()
+    }
+
+    pub fn save_shared(&self) -> Result<(), String> {
+        self.clone().persist_shared().map(drop)
+    }
+
+    fn persist_shared(mut self) -> Result<Self, String> {
+        let path = crate::library::shared_transcription_path()?;
+        self.resolve_paths(config_dir(&path)?)?;
+        // The validator already parsed the base URL. Normalize equivalent spellings without
+        // touching a case-sensitive reverse-proxy path, a model ID, or an environment name.
+        self.endpoint
+            .truncate(self.endpoint.trim_end_matches('/').len());
+        if let Some((scheme, rest)) = self.endpoint.split_once("://") {
+            let authority_end = scheme.len() + 3 + rest.find('/').unwrap_or(rest.len());
+            self.endpoint[..authority_end].make_ascii_lowercase();
+        }
+        self.write_to(&path)?;
+        Ok(self)
     }
 
     fn read(path: &Path, file: File) -> Result<Self, String> {
@@ -124,11 +163,15 @@ impl TranscriptionConfig {
                 };
             }
         }
-        let mut bytes = serde_json::to_vec_pretty(&config)
+        config.write_to(&path)
+    }
+
+    fn write_to(&self, path: &Path) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec_pretty(self)
             .map_err(|_| "Cannot serialize transcription config".to_owned())?;
         bytes.push(b'\n');
         check_size(bytes.len())?;
-        crate::prefs::write_atomic(&path, &bytes)
+        crate::prefs::write_atomic(path, &bytes)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -393,5 +436,88 @@ mod tests {
         assert!(config.validate().is_err());
         config.speaker_adapter_config = "model.json".into();
         assert_eq!(config.validate().is_ok(), QUALIFIED_LIVE_SPEAKERS);
+    }
+
+    #[test]
+    fn explicit_import_survives_exe_moves_without_changing_the_route_or_sibling_check() {
+        crate::prefs::tests::with_isolated_appdata(|| {
+            let shared = crate::library::shared_transcription_path().unwrap();
+            let portable = Temp::new();
+            let moved = Temp::new();
+            let exe = portable.0.join("recorder.exe");
+            let sibling = exe.with_file_name(FILENAME);
+            let moved_exe = moved.0.join("recorder.exe");
+            let config = TranscriptionConfig {
+                endpoint: "https://ExAmPlE.test/Speech/v1/".into(),
+                api_key_env: "EXAMPLE_UNSET_TRANSCRIPTION_KEY".into(),
+                transcript_output_folder: "captions".into(),
+                speaker_adapter_config: "models/adapter.json".into(),
+                ..example()
+            };
+            config.save(&sibling).unwrap();
+            let old = TranscriptionConfig::load_effective_next_to(&exe)
+                .unwrap()
+                .unwrap();
+            assert_eq!(old.endpoint, config.endpoint);
+            assert!(!shared.exists());
+            assert!(
+                TranscriptionConfig::load_effective_next_to(&moved_exe)
+                    .unwrap()
+                    .is_none()
+            );
+
+            let saved = TranscriptionConfig::import_shared(&sibling).unwrap();
+            assert_eq!(saved.endpoint, "https://example.test/Speech/v1");
+            let disk: TranscriptionConfig =
+                serde_json::from_slice(&fs::read(&shared).unwrap()).unwrap();
+            assert_eq!(disk.transcript_output_folder, portable.0.join("captions"));
+            assert_eq!(
+                disk.speaker_adapter_config,
+                portable.0.join("models/adapter.json")
+            );
+            assert_eq!(disk.api_key_env, config.api_key_env);
+            assert!(!crate::library::load().unwrap().prefer_server);
+            assert!(!crate::library::config_path().unwrap().exists());
+
+            // An adjacent configuration is still visible to the explicit CLI check; it cannot
+            // override an explicitly shared connection in the GUI, even after moving the EXE.
+            example().save(&moved_exe.with_file_name(FILENAME)).unwrap();
+            assert_eq!(
+                TranscriptionConfig::load_optional_next_to(&moved_exe).unwrap(),
+                Some(example())
+            );
+            assert_eq!(
+                TranscriptionConfig::load_effective_next_to(&moved_exe).unwrap(),
+                Some(saved)
+            );
+            fs::write(&shared, b"{").unwrap();
+            assert!(TranscriptionConfig::load_effective_next_to(&moved_exe).is_err());
+            assert_eq!(fs::read(&shared).unwrap(), b"{");
+            assert_eq!(
+                TranscriptionConfig::load_optional_next_to(&moved_exe).unwrap(),
+                Some(example())
+            );
+        });
+    }
+
+    #[test]
+    fn invalid_shared_save_or_import_preserves_the_last_explicit_connection() {
+        crate::prefs::tests::with_isolated_appdata(|| {
+            example().save_shared().unwrap();
+            let shared = crate::library::shared_transcription_path().unwrap();
+            let good = fs::read(&shared).unwrap();
+            let candidate = Temp::new();
+            let file = candidate.0.join("chosen.json");
+            fs::write(&file, br#"{"version":1,"endpoint":"https://example.test","model":"asr","api_key":"never-copy-this"}"#).unwrap();
+            let error = TranscriptionConfig::import_shared(&file).unwrap_err();
+            assert!(!error.contains("never-copy-this"));
+            assert_eq!(fs::read(&shared).unwrap(), good);
+            let invalid = TranscriptionConfig {
+                api_key_env: "not-an-env-name".into(),
+                ..example()
+            };
+            assert!(invalid.save_shared().is_err());
+            assert_eq!(fs::read(&shared).unwrap(), good);
+        });
     }
 }

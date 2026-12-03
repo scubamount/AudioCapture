@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import wave
@@ -87,7 +88,8 @@ def check_local_control(worker, root):
 
     (capabilities,) = run(worker, "control", "diagnostics", "capabilities", "--json")
     assert capabilities["ok"] and capabilities["schema_version"] == 1
-    assert capabilities["provider"] == "local" and capabilities["file_types"] == ["mp4"]
+    assert capabilities["provider"] == "local"
+    assert sorted(capabilities["file_types"]) == ["flac", "m4a", "mp3", "mp4", "ogg", "opus", "wav"]
     assert capabilities["profile_id"] == "local-whisper"
 
     launcher = worker.with_name("audio-capture.exe").resolve(strict=True)
@@ -115,6 +117,10 @@ def check_local_control(worker, root):
     assert set(tools["audio_capture_batch"]["inputSchema"]["properties"]["action"]["enum"]) == {
         "preview", "commit", "list", "status", "cancel",
     }
+    description = tools["audio_capture_batch"]["description"].lower()
+    advertised = set(re.findall(r"\.([a-z0-9]+)\b", description))
+    assert advertised == set(capabilities["file_types"]), "MCP batch description differs from supported file types"
+    assert "explicit approval" in description
 
 
 def main():

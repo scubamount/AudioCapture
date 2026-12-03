@@ -1,6 +1,7 @@
 //! Audio-only import from a held local video file. No playback device participates.
 
 mod mp4;
+mod ogg_opus;
 mod platform;
 mod stream;
 
@@ -35,6 +36,18 @@ fn container_type(header: &[u8]) -> Option<PCWSTR> {
         0x6c,
     ]) {
         Some(w!("video/x-ms-wmv"))
+    } else {
+        None
+    }
+}
+
+fn audio_type(header: &[u8]) -> Option<PCWSTR> {
+    if header.starts_with(b"RIFF") && header.get(8..12) == Some(b"WAVE") {
+        Some(w!("audio/wav"))
+    } else if header.starts_with(b"fLaC") {
+        Some(w!("audio/flac"))
+    } else if header.starts_with(b"ID3") || matches!(header, [0xff, b, ..] if b & 0xe6 == 0xe2) {
+        Some(w!("audio/mpeg"))
     } else {
         None
     }
@@ -84,6 +97,29 @@ pub(super) struct PcmReader {
 
 impl PcmReader {
     pub(super) fn open(input: &File) -> Result<Self, String> {
+        Self::open_media(input, false)
+    }
+
+    pub(super) fn open_local(input: &File) -> Result<(Box<dyn Read>, &'static str), String> {
+        let mut file = input.try_clone().map_err(|e| e.to_string())?;
+        let mut magic = [0; 4];
+        file.rewind()
+            .and_then(|_| file.read_exact(&mut magic))
+            .and_then(|_| file.rewind())
+            .map_err(|e| format!("Cannot read the selected file: {e}"))?;
+        if &magic == b"OggS" {
+            return Ok((
+                Box::new(ogg_opus::OpusPcm::open(file).map_err(|e| e.to_string())?),
+                "ogg-opus-pcm16-mono-16000-v1",
+            ));
+        }
+        Ok((
+            Box::new(Self::open_media(input, true)?),
+            "windows-media-foundation-first-audio-pcm16-mono-16000-v1",
+        ))
+    }
+
+    fn open_media(input: &File, allow_audio: bool) -> Result<Self, String> {
         let mut file = input
             .try_clone()
             .map_err(|e| format!("Cannot duplicate video file: {e}"))?;
@@ -93,7 +129,14 @@ impl PcmReader {
             .and_then(|()| file.read(&mut header))
             .map_err(|e| format!("Cannot inspect video container: {e}"))?;
         let mime = container_type(&header[..count])
-            .ok_or("Unsupported or invalid local video container")?;
+            .or_else(|| {
+                if allow_audio {
+                    audio_type(&header[..count])
+                } else {
+                    None
+                }
+            })
+            .ok_or("Unsupported or invalid local media file")?;
         let hidden = if mp4::is_container(&header[..count]) {
             mp4::additional_audio_tracks(&mut file)
                 .map_err(|e| format!("Cannot inspect MP4 audio tracks: {e}"))?
@@ -112,14 +155,14 @@ impl PcmReader {
                 MFCreateSourceReaderFromByteStream(&bytes, None)
             })()
         }
-        .map_err(|e| format!("Windows cannot open this video container: {e}"))?;
+        .map_err(|e| format!("Windows cannot open this media file: {e}"))?;
         unsafe {
             reader
                 .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
                 .map_err(|e| format!("Cannot disable video streams: {e}"))?;
             reader
                 .GetNativeMediaType(AUDIO, 0)
-                .map_err(|e| format!("Video has no readable embedded audio track: {e}"))?;
+                .map_err(|e| format!("This file has no readable audio track: {e}"))?;
             (|| -> windows_core::Result<()> {
                 reader.SetStreamSelection(AUDIO, true)?;
                 let target = MFCreateMediaType()?;
@@ -234,5 +277,14 @@ mod tests {
         assert!(container_type(b"RIFF1234WAVE").is_none());
         assert!(container_type(b"\0\0\0\x1cftypisom").is_some());
         assert!(container_type(b"RIFF1234AVI ").is_some());
+        for header in [
+            b"RIFF1234WAVE".as_slice(),
+            b"ID3\x04",
+            b"\xff\xfb\x90\x64",
+            b"fLaC",
+        ] {
+            assert!(audio_type(header).is_some());
+        }
+        assert!(audio_type(b"#EXTM3U\nhttps://example.invalid/").is_none());
     }
 }

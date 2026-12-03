@@ -22,9 +22,9 @@ import uuid
 from test_live_ui_latency import JobLimit, Native, ProcessInfo, Startup, WM_CLOSE, until
 
 
-OPEN_LOCAL, INPUT, OUTPUT = 141, 191, 194
-PREVIEW, APPROVE, STATUS, REVIEW = 196, 197, 199, 200
-IMPORT, MODEL_DIR, NEXT_PAGE = 201, 203, 205
+INPUT, OUTPUT, OUTPUT_EDIT = 191, 194, 229
+APPROVE, STATUS, REVIEW = 197, 199, 200
+MODEL_STATUS, IMPORT_FOLDER, NEXT_PAGE = 203, 204, 205
 REVISION = "911407f4214e0e1d82085af863093ec0b66f9cd6"
 VERSION = {"schema_version": 1}
 TERMINAL = {"completed", "failed", "cancelled", "interrupted"}
@@ -335,11 +335,10 @@ def create_profile(root):
     output = root / "transcripts"
     for folder in (profile, temp, output):
         folder.mkdir()
-    env = {key: value for key, value in os.environ.items() if not key.upper().startswith((
-        "AUDIOCAPTURE_", "AUDIO_CAPTURE_", "RAYON_", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-    ))}
+    env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "SystemDrive", "COMSPEC",
+           "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE") if key in os.environ}
     env.update(PATH="", LOCALAPPDATA=str(profile), APPDATA=str(profile), TEMP=str(temp), TMP=str(temp),
-               AUDIO_CAPTURE_STATE_DIR=str(root / "state"))
+               USERPROFILE=str(root), AUDIO_CAPTURE_ARCHIVE=str(root / "archive.db"), AUDIO_CAPTURE_STATE_DIR=str(root / "state"))
     return output, env
 
 
@@ -483,6 +482,31 @@ def run_cli_or_mcp(api, desktop, desk, recorder, model, video, root, seconds, *,
     return result
 
 
+def pick_model(api, desk, pid, app, button, title, path):
+    # Post the command: the common dialog runs its own modal message loop.
+    api.post(app, 0x0111, button, api.control(app, button))
+    dialog = until('native model picker', lambda: api.window(desk, pid, title))
+    def filename_edit():
+        edits = []
+
+        @api.callback
+        def child(hwnd, _):
+            name = c.create_unicode_buffer(64)
+            api.user.GetClassNameW(hwnd, name, len(name))
+            if name.value == 'Edit' and api.user.GetDlgCtrlID(hwnd) in (0x47C, 0x480):  # cmb13 or edt1
+                edits.append(hwnd)
+            return True
+
+        api.user.EnumChildWindows(dialog, child, 0)
+        return next(iter(edits), None)
+
+    api.user.GetDlgCtrlID.argtypes = [w.HWND]
+    api.user.EnumChildWindows.argtypes = [w.HWND, api.callback, w.LPARAM]
+    api.set_text(until('picker filename or folder field', filename_edit), path)
+    api.post(api.control(dialog, 1), 0x00F5, 0, 0)  # BM_CLICK on the real confirmation button
+    until('model picker closes', lambda: not api.window(desk, pid, title))
+
+
 def run_ui(api, desktop, desk, recorder, model, video, root, seconds):
     output, env = create_profile(root)
     with api.job(desk, desktop) as job, job.process(recorder, env, root, gui=True) as process:
@@ -491,25 +515,24 @@ def run_ui(api, desktop, desk, recorder, model, video, root, seconds):
             return test()
 
         app = until("recorder window", lambda: observe(lambda: api.window(desk, process.pid, "Audio Capture")))
-        api.button(app, OPEN_LOCAL)
+        api.navigate(app, "Transcribe")
+        api.button(app, 231)  # Saved file
         status_control = api.control(app, STATUS)
-        import_button = api.control(app, IMPORT)
-        until("native local file panel", lambda: observe(lambda: (
-            api.read_text(status_control).startswith("Extract the English base.en model pack.")
-            and api.user.IsWindowVisible(import_button)
-            and api.user.IsWindowEnabled(import_button)
-        )))
-        api.set_text(api.control(app, MODEL_DIR), model)
-        api.button(app, IMPORT)
-        until("verified model import", lambda: observe(lambda: (
-            api.read_text(status_control).startswith("Model installed.")
-            and api.user.IsWindowEnabled(api.control(app, PREVIEW))
-        )), seconds=180)
-        api.set_text(api.control(app, INPUT), video)
+        model_status = api.control(app, MODEL_STATUS)
+        until("native local file panel", lambda: observe(lambda: api.user.IsWindowEnabled(api.control(app, 192))))
+        pick_model(api, desk, process.pid, app, 192, 'Choose a file to transcribe on this computer', video)
+        until("model needed for selected file", lambda: observe(lambda: api.read_text(model_status).startswith("Not installed.")))
+        api.button(app, 219)  # More options exposes import of an already extracted pack.
+        until("folder import available", lambda: api.user.IsWindowEnabled(api.control(app, IMPORT_FOLDER)))
+        pick_model(api, desk, process.pid, app, IMPORT_FOLDER, 'Import the extracted English model folder', model)
+        until("verified model import", lambda: observe(lambda: api.read_text(model_status).startswith("Ready.")), seconds=180)
+        until("automatic preview", lambda: observe(lambda: api.user.IsWindowEnabled(api.control(app, APPROVE))))
+        api.button(app, OUTPUT_EDIT)
         api.set_text(api.control(app, OUTPUT), output)
-        api.button(app, PREVIEW)
-        until("approval-ready preview", lambda: observe(lambda: (
+        assert not api.user.IsWindowEnabled(api.control(app, APPROVE)), "Editing must invalidate the previous preview."
+        until("automatic preview for the chosen folder", lambda: observe(lambda: (
             api.read_text(status_control).startswith("Ready to transcribe")
+            and str(output) in api.read_text(status_control)
             and api.user.IsWindowEnabled(api.control(app, APPROVE))
         )))
         assert not list(output.rglob("*.txt")), "Preview started work before approval."

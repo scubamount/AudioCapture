@@ -242,6 +242,11 @@ def index_for(output):
     return path, rows
 
 
+def recovery_text(harness, interval):
+    entries = dict(line.split("\t", 1) for line in harness.run("recover-live", "list").splitlines())
+    return Path(entries[interval])
+
+
 def streaming(harness, root):
     output = root / "Live output ü"
     output.mkdir()
@@ -268,12 +273,18 @@ def streaming(harness, root):
             first = RATE
             partial = start(child, interval, [DISCORD, MIC], first)
             assert partial.is_file() and partial.name.endswith(".partial.txt")
+            assert partial.parent == output
             middle = first + RATE * 4
             pcm(child, 0, first, middle, 1000)
+            update = child.state("active", lambda row: PROGRAM_TEXT in (row.get("preview") or ""))
+            assert Path(update["path"]) == partial
+            first_draft = partial.read_text(encoding="utf-8")
+            assert PROGRAM_TEXT in first_draft and MIC_TEXT not in first_draft, first_draft
             pcm(child, 1, first, middle, -1000)
-            child.state("active", lambda row: MIC_TEXT in (row.get("preview") or ""))
+            update = child.state("active", lambda row: MIC_TEXT in (row.get("preview") or ""))
+            assert Path(update["path"]) == partial
             draft = partial.read_text(encoding="utf-8")
-            assert PROGRAM_TEXT in draft and MIC_TEXT in draft, draft
+            assert draft.startswith(first_draft) and MIC_TEXT in draft, draft
             assert not list(output.glob("*.segments.jsonl"))
             end = middle + RATE // 2
             pcm(child, 0, middle, end, 1000)
@@ -288,6 +299,7 @@ def streaming(harness, root):
         assert sorted(req.frames for req in endpoint.requests) == [RATE // 2, RATE * 4, RATE * 4]
         assert sum(req.first_sample < 0 for req in endpoint.requests) == 1
         assert final != collision and collision.read_bytes() == b"Leave this output alone."
+        assert not list(output.glob("*.partial.txt"))
         text = final.read_text(encoding="utf-8")
         assert text.count(PROGRAM_TEXT) == 2 and text.count(MIC_TEXT) == 1
         assert DISCORD in text and MIC in text
@@ -302,6 +314,52 @@ def streaming(harness, root):
         assert any(row["type"] == "recording" and row["id"] == "sample-recording" for row in rows)
         assert rows[-1]["type"] == "end" and rows[-1]["cutoff_frame"] == end
         assert not list(root.rglob("*.wav")), "Transcript-only run left behind WAV audio"
+
+
+def speech_only(harness, root):
+    output = root / 'live text'
+    output.mkdir()
+    replies = [('.', False), (' …?! ', True), ('\t', False), ('I.', False), ('7', True),
+               ('¿Sí?', False), ('行。', True), ('.', True), ('you', True), ('', False)]
+    expected = []
+    sources = [MIC, DISCORD]
+
+    def response(req):
+        text, timed = replies[req.first_sample - 1]
+        return {'text': text, **({'segments': [{'start': 0, 'end': 1, 'text': text}]} if timed else {})}
+
+    with MockASR(response=response) as server, harness.live(server, output, sources) as child:
+        child.state('ready')
+        draft = start(child, 'speech-only', sources)
+        expected_text = draft.read_bytes()
+        frames = [0, 0]
+        for i, (reply, _) in enumerate(replies):
+            src = i % len(sources)
+            end = frames[src] + 4 * RATE
+            pcm(child, src, frames[src], end, i + 1)
+            frames[src] = end
+            update = child.state('active', lambda row: row.get('path') == str(draft) and 'Request ' in row['message'])
+            actual = draft.read_bytes()
+            if any(ch.isalnum() for ch in reply):
+                assert actual.startswith(expected_text) and reply in actual[len(expected_text):].decode('utf-8')
+                assert reply in update['preview']
+                expected.append((sources[src], end - 4 * RATE, end, reply))
+            else:
+                assert 'preview' not in update and actual == expected_text, (
+                    'non-speech reached the preview or draft', reply, update.get('preview'))
+            expected_text = actual
+        assert frames[0] == frames[1]
+        child.send(encode_control('End', end=frames[0]))
+        saved = Path(child.state('complete')['path'])
+        child.done()
+    assert len(server.requests) == len(replies)
+    assert saved.read_bytes().startswith(expected_text) and not draft.exists()
+    _, rows = index_for(saved)
+    recognized = [(r['source'], r['start_frame'], r['end_frame'], r['text'])
+                  for r in rows if r['type'] == 'speech' and r['text']]
+    assert recognized == expected and rows[-1]['speech_entries'] == len(expected)
+    assert [r['id'] for r in rows if r['type'] == 'request'] == [r['id'] for r in rows if r['type'] == 'speech']
+    assert rows[-1]['gaps'] == 0 and not rows[-1]['incomplete']
 
 
 def recover(harness, root):
@@ -332,11 +390,13 @@ def recover(harness, root):
             finally:
                 release_request.set()
         assert PROGRAM_TEXT in partial.read_text(encoding="utf-8")
-        assert interval in harness.run("recover-live", "list")
+        private = recovery_text(harness, interval)
+        assert partial.parent == output and private != partial
         # Simulate a torn UTF-8 append after the last durable checkpoint.
-        with partial.open("ab") as tail:
+        with private.open("ab") as tail:
             tail.write(b"torn \xe2\x82")
         first = Path(harness.run("recover-live", "publish", interval).strip())
+        assert not partial.exists()
         text = first.read_bytes()
         assert PROGRAM_TEXT.encode() in text and b"torn" not in text
         assert len(endpoint.requests) == 2, endpoint.requests
@@ -360,14 +420,14 @@ def destination_loss(harness, root):
         with harness.live(endpoint, output, [DISCORD]) as child:
             child.state("ready")
             partial = start(child, interval, [DISCORD])
+            assert partial.parent == output and partial.is_file()
             pcm(child, 0, 0, RATE // 10, 1000)
             output.rename(root / "Unavailable")
             output.write_bytes(b"Leave this unrelated file alone.")
             child.send(encode_control("End", end=RATE // 10))
             child.state("error")
             child.done(expected=1)
-        assert PROGRAM_TEXT in partial.read_text(encoding="utf-8")
-        assert interval in harness.run("recover-live", "list")
+        assert PROGRAM_TEXT in recovery_text(harness, interval).read_text(encoding="utf-8")
         final = Path(harness.run("recover-live", "publish", interval, "--output-dir", recovered).strip())
         assert final.parent.resolve() == recovered.resolve()
         assert PROGRAM_TEXT in final.read_text(encoding="utf-8")
@@ -438,7 +498,7 @@ def batch(harness, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    cases = {case.__name__: case for case in (streaming, recover, destination_loss, batch)}
+    cases = {case.__name__: case for case in (streaming, speech_only, recover, destination_loss, batch)}
     parser.add_argument("worker", type=Path, nargs="?", help="Extracted transcribe.exe")
     parser.add_argument("--serve", action="store_true", help="Start a loopback mock for GUI tests")
     parser.add_argument("--port", type=int, default=0, help="Loopback port, or zero for an available port")

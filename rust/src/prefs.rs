@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -113,6 +113,8 @@ pub struct Settings {
     pub opus_kbps: u32,
     pub flac_level: u8,
     pub folder: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_output_folder: Option<PathBuf>,
     pub separate: bool,
     pub mixed: bool,
     pub skip_silence: bool,
@@ -160,6 +162,7 @@ impl Settings {
             opus_kbps: 128,
             flac_level: 5,
             folder,
+            transcript_output_folder: None,
             separate: true,
             mixed: false,
             skip_silence: false,
@@ -187,6 +190,19 @@ fn root() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .map(|p| p.join("AudioCaptureRust"))
         .ok_or_else(|| "LOCALAPPDATA is unavailable".into())
+}
+
+/// The active profile's write destination, even when reading an older C++ profile.
+pub fn settings_path() -> Result<PathBuf, String> {
+    Ok(root()?.join("settings.json"))
+}
+
+pub fn default_live_transcript_folder() -> Result<PathBuf, String> {
+    let base = root()?;
+    if !base.is_absolute() {
+        return Err("LOCALAPPDATA is not an absolute path. Choose a transcript folder.".into());
+    }
+    Ok(base.join("Transcripts"))
 }
 
 pub(crate) fn recent_path() -> Result<PathBuf, String> {
@@ -244,8 +260,60 @@ fn write_current(path: &Path, settings: &Settings) -> Result<(), String> {
     write_atomic(path, &data)
 }
 
+/// Inspect the signature only; no SQLite connection, migration, or journal can be opened here.
+pub(crate) fn check_json_destination(path: &Path) -> std::io::Result<bool> {
+    let Some(mut file) = open_optional(path)? else {
+        return Ok(false);
+    };
+    let mut header = [0; 16];
+    match file.read_exact(&mut header) {
+        Ok(()) if &header == b"SQLite format 3\0" => Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "{} contains a SQLite database. It cannot be replaced with settings.",
+                path.display()
+            ),
+        )),
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+fn publish_new_json(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let wide = |p: &Path| {
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    // Both names are in this directory. Use its long-path representation, without replacing a
+    // file that another process created after our missing-file check.
+    let from = fs::canonicalize(from)?;
+    let to = std::path::absolute(to)?;
+    let to = from.with_file_name(
+        to.file_name()
+            .ok_or_else(|| std::io::Error::other("Missing settings filename"))?,
+    );
+    if unsafe {
+        MoveFileExW(
+            wide(&from).as_ptr(),
+            wide(&to).as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let dir = path.parent().ok_or("Settings destination has no parent")?;
+    let existed =
+        check_json_destination(path).map_err(|e| format!("Cannot save {}: {e}", path.display()))?;
     fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temp = dir.join(format!(".settings-{}-{sequence}.tmp", std::process::id()));
@@ -258,13 +326,31 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)
+        if !existed {
+            publish_new_json(&temp, path)
+        } else if check_json_destination(path)? {
+            fs::rename(&temp, path)
+        } else {
+            publish_new_json(&temp, path)
+        }
     })();
     if let Err(e) = result {
         let _ = fs::remove_file(&temp);
         return Err(format!("Cannot save {}: {e}", path.display()));
     }
     Ok(())
+}
+
+/// Only an absent entry is optional. A dangling link or unreadable file is not a missing setting.
+pub(crate) fn open_optional(path: &Path) -> std::io::Result<Option<fs::File>> {
+    match fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == ErrorKind::NotFound => match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            _ => Err(error),
+        },
+        Err(error) => Err(error),
+    }
 }
 
 fn optional_file(path: &Path) -> Result<bool, String> {
@@ -398,21 +484,30 @@ fn preset_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(dir.join("presets").join(format!("{name}.json")))
 }
 
-pub fn load() -> Result<Settings, String> {
-    let path = root()?.join("settings.json");
-    if optional_file(&path)? {
-        return read_current(&path);
+fn locate_settings() -> Result<Option<(PathBuf, bool)>, String> {
+    let current = settings_path()?;
+    if optional_file(&current)? {
+        return Ok(Some((current, false)));
     }
     let old = legacy_root()?.join("settings.json");
-    if optional_file(&old)? {
-        legacy(&old)
-    } else {
-        Ok(Settings::default())
+    Ok(optional_file(&old)?.then_some((old, true)))
+}
+
+/// Exact file backing current recorder preferences; None means built-in defaults.
+pub fn settings_source() -> Result<Option<PathBuf>, String> {
+    Ok(locate_settings()?.map(|(path, _)| path))
+}
+
+pub fn load() -> Result<Settings, String> {
+    match locate_settings()? {
+        Some((path, false)) => read_current(&path),
+        Some((path, true)) => legacy(&path),
+        None => Ok(Settings::default()),
     }
 }
 
 pub fn save(settings: &Settings) -> Result<(), String> {
-    write_current(&root()?.join("settings.json"), settings)
+    write_current(&settings_path()?, settings)
 }
 
 fn tombstones_path(base: &Path) -> PathBuf {
@@ -488,6 +583,7 @@ pub fn load_preset(name: &str) -> Result<Settings, String> {
 pub fn save_preset(name: &str, settings: &Settings) -> Result<(), String> {
     let mut preset = settings.clone();
     preset.remembered_program = None;
+    preset.transcript_output_folder = None;
     write_current(&preset_path(&root()?, name)?, &preset)
 }
 
@@ -532,7 +628,7 @@ pub fn delete_preset(name: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -557,6 +653,7 @@ mod tests {
             opus_kbps: 256,
             flac_level: 8,
             folder: PathBuf::from("selected-folder"),
+            transcript_output_folder: Some(PathBuf::from("selected-transcripts")),
             separate: false,
             mixed: true,
             skip_silence: true,
@@ -606,7 +703,7 @@ mod tests {
 
     // Public preference operations use LOCALAPPDATA. Isolate each fixture in a child
     // so parallel tests never change the running process's environment.
-    fn with_isolated_appdata(check: impl FnOnce()) {
+    pub(crate) fn with_isolated_appdata(check: impl FnOnce()) {
         let thread = std::thread::current();
         let name = thread.name().unwrap();
         let marker = "AUDIOCAPTURE_PREFS_TEST_NAME";
@@ -632,6 +729,8 @@ mod tests {
             .args(["--exact", name, "--nocapture"])
             .env(marker, name)
             .env("LOCALAPPDATA", &base)
+            .env("USERPROFILE", &base)
+            .env_remove("AUDIO_CAPTURE_ARCHIVE")
             .output()
             .unwrap();
         fs::remove_dir_all(base).unwrap();
@@ -650,10 +749,13 @@ mod tests {
             let old = legacy_root().unwrap().join("settings.json");
             assert_eq!(load().unwrap(), Settings::default());
             assert!(!current.exists() && !old.exists());
+            assert_eq!(settings_path().unwrap(), current);
+            assert_eq!(settings_source().unwrap(), None);
 
             fs::create_dir(old.parent().unwrap()).unwrap();
             let old_contents = br#"{"recordingMode":1,"skipSilence":true}"#;
             fs::write(&old, old_contents).unwrap();
+            assert_eq!(settings_source().unwrap().as_deref(), Some(old.as_path()));
             let mut historical = Settings::historical_defaults();
             assert_eq!(historical.format, "wav");
             assert_eq!(historical.channels, 2);
@@ -668,6 +770,10 @@ mod tests {
             fs::create_dir(current.parent().unwrap()).unwrap();
             let partial = br#"{"version":1,"settings":{"mic_gain":0.5}}"#;
             fs::write(&current, partial).unwrap();
+            assert_eq!(
+                settings_source().unwrap().as_deref(),
+                Some(current.as_path())
+            );
             let mut expected = Settings::historical_defaults();
             expected.mic_gain = 0.5;
             assert_eq!(load().unwrap(), expected);
@@ -676,6 +782,27 @@ mod tests {
             assert!(load().unwrap_err().contains("Invalid settings"));
             assert_eq!(fs::read(&current).unwrap(), b"{");
             assert_eq!(fs::read(&old).unwrap(), old_contents);
+        });
+    }
+
+    #[test]
+    fn live_library_preference_survives_restart_without_creating_output() {
+        with_isolated_appdata(|| {
+            let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+            let library = base.join("AudioCaptureRust").join("Transcripts");
+            let mut settings = load().unwrap();
+            assert_eq!(settings.transcript_output_folder, None);
+            assert_eq!(default_live_transcript_folder().unwrap(), library);
+            let chosen = base.join("Chosen transcripts");
+            settings.transcript_output_folder = Some(chosen.clone());
+            save(&settings).unwrap();
+            assert_eq!(load().unwrap(), settings);
+            save_preset("Recorder", &settings).unwrap();
+            assert_eq!(
+                load_preset("Recorder").unwrap().transcript_output_folder,
+                None
+            );
+            assert!(!library.exists() && !chosen.exists());
         });
     }
 
@@ -772,6 +899,25 @@ mod tests {
         fs::write(&path, b"{").unwrap();
         assert!(legacy(&path).is_err());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn concurrent_first_publication_does_not_replace_an_unexpected_database() {
+        with_isolated_appdata(|| {
+            let metadata = settings_path().unwrap();
+            fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+            let staged = metadata.with_file_name("new-settings.tmp");
+            fs::write(&staged, b"{}").unwrap();
+            let initially_missing = !check_json_destination(&metadata).unwrap();
+            assert!(initially_missing);
+            rusqlite::Connection::open(&metadata)
+                .unwrap()
+                .execute_batch("CREATE TABLE keep_me(id INTEGER)")
+                .unwrap();
+            let before = fs::read(&metadata).unwrap();
+            assert!(publish_new_json(&staged, &metadata).is_err());
+            assert_eq!(fs::read(metadata).unwrap(), before);
+        });
     }
 
     #[test]

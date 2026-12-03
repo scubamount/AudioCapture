@@ -17,6 +17,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub use audio_capture::transcription_endpoint::{Endpoint, canonical_key, endpoint};
 use windows_sys::Win32::Networking::WinHttp::*;
 
+mod model_download;
+pub(super) use model_download::{download_model, download_voice_model};
+
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const BLOCK_SIZE: usize = 64 * 1024;
 static NEXT_BOUNDARY: AtomicU64 = AtomicU64::new(0);

@@ -5,6 +5,9 @@ pub(crate) mod export;
 pub(crate) mod importer;
 pub(crate) mod inputs;
 mod live_import;
+pub(crate) use live_import::{
+    PublishedIndexError, archive_cli, archive_verified_into, catchup_journal, parse_archive_id,
+};
 pub(crate) mod model;
 pub(crate) mod naming;
 pub(crate) mod store;

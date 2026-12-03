@@ -6,29 +6,129 @@ use std::path::Path;
 
 pub(super) struct FileOutput {
     pub path: PathBuf,
+    temp_path: PathBuf,
     pub writer: Option<encode::Writer>,
+    manifest_path: PathBuf,
+    config: Config,
+    name: String,
+    id: u128,
+    segment: u32,
+    frames: u64,
+    start_frame: u64,
+    manifest: BufWriter<File>,
 }
 
 impl FileOutput {
     fn open(config: &Config, name: &str, id: u128) -> Result<Self, String> {
+        let path = output_path(config, name, id);
+        let temp_path = path.with_extension(format!(
+            "{}.part",
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("wav")
+        ));
+        let manifest_path = path.with_extension("segments.jsonl");
+        let manifest = BufWriter::new(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&manifest_path)
+                .map_err(|error| format!("{}: {error}", manifest_path.display()))?,
+        );
         Ok(Self {
-            path: output_path(config, name, id),
-            writer: Some(new_writer(config, name, id)?),
+            path,
+            temp_path: temp_path.clone(),
+            writer: Some(new_writer_path(config, &temp_path)?),
+            manifest_path,
+            config: config.clone(),
+            name: name.to_string(),
+            id,
+            segment: 0,
+            frames: 0,
+            start_frame: 0,
+            manifest,
         })
     }
+
+    fn segment_frames(&self) -> u64 {
+        self.config.segment_seconds.max(1) * RATE
+    }
+
+    fn record_segment(&mut self) -> Result<(), String> {
+        if self.frames == 0 {
+            return Ok(());
+        }
+        let line = json!({
+            "path": self.path.to_string_lossy(),
+            "start_frame": self.start_frame,
+            "frames": self.frames,
+        });
+        serde_json::to_writer(&mut self.manifest, &line).map_err(|error| {
+            format!("Segment manifest {}: {error}", self.manifest_path.display())
+        })?;
+        self.manifest
+            .write_all(b"\n")
+            .map_err(|error| format!("Segment manifest {}: {error}", self.manifest_path.display()))
+    }
+
+    fn rotate(&mut self) -> Result<(), String> {
+        self.finish_writer()?;
+        self.record_segment()?;
+        self.start_frame += self.frames;
+        self.frames = 0;
+        self.segment += 1;
+        let path = output_path_part(&self.config, &self.name, self.id, self.segment);
+        let temp_path = path.with_extension(format!(
+            "{}.part",
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("wav")
+        ));
+        self.writer = Some(new_writer_path(&self.config, &temp_path)?);
+        self.temp_path = temp_path;
+        self.path = path;
+        Ok(())
+    }
+
     pub fn write(&mut self, samples: &[f32]) -> Result<(), String> {
+        let channels = self.config.channels.max(1) as usize;
+        let frames = (samples.len() / channels) as u64;
+        if frames > 0 && self.frames >= self.segment_frames() {
+            self.rotate()?;
+        }
         self.writer
             .as_mut()
             .unwrap()
             .write(samples)
-            .map_err(|error| format!("{error}: {}", self.path.display()))
+            .map_err(|error| format!("{error}: {}", self.path.display()))?;
+        self.frames += frames;
+        Ok(())
     }
+
+    fn finish_writer(&mut self) -> Result<(), String> {
+        if let Some(writer) = self.writer.take() {
+            writer
+                .finish()
+                .map_err(|error| format!("{error}: {}", self.path.display()))?;
+            if self.temp_path.exists() {
+                std::fs::rename(&self.temp_path, &self.path).map_err(|error| {
+                    format!(
+                        "{} -> {}: {error}",
+                        self.temp_path.display(),
+                        self.path.display()
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<(), String> {
-        self.writer
-            .take()
-            .unwrap()
-            .finish()
-            .map_err(|error| format!("{error}: {}", self.path.display()))
+        self.finish_writer()?;
+        self.record_segment()?;
+        self.manifest
+            .flush()
+            .map_err(|error| format!("Segment manifest {}: {error}", self.manifest_path.display()))
     }
 }
 
@@ -141,6 +241,91 @@ pub(super) enum Mapping {
     Saved,
     Pause,
     Silence,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kill_before_finish_leaves_a_partial_segment() {
+        let folder = std::env::temp_dir().join(format!(
+            "capture-kill-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let config = Config {
+            inputs: vec![],
+            folder: folder.clone(),
+            format: "wav".into(),
+            rate: 48_000,
+            channels: 1,
+            bitrate: 32,
+            flac_level: 5,
+            separate: false,
+            mixed: true,
+            skip_silence: false,
+            segment_seconds: 1,
+            monitor: None,
+            monitor_only: false,
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut output = FileOutput::open(&config, "test", 2).unwrap();
+        let second = vec![0.0f32; 48_000];
+        output.write(&second).unwrap();
+        output.write(&second).unwrap();
+        let manifest_path = output.manifest_path.clone();
+        drop(output);
+        assert!(folder.join("test-2.wav").exists());
+        assert!(folder.join("test-2-part001.wav.part").exists());
+        let manifest = std::fs::read_to_string(manifest_path).unwrap();
+        assert_eq!(manifest.lines().count(), 1);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn file_output_rotates_at_segment_boundary() {
+        let folder = std::env::temp_dir().join(format!(
+            "capture-segment-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let config = Config {
+            inputs: vec![],
+            folder: folder.clone(),
+            format: "wav".into(),
+            rate: 48_000,
+            channels: 1,
+            bitrate: 32,
+            flac_level: 5,
+            separate: false,
+            mixed: true,
+            skip_silence: false,
+            segment_seconds: 1,
+            monitor: None,
+            monitor_only: false,
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut output = FileOutput::open(&config, "test", 1).unwrap();
+        let second = vec![0.0f32; 48_000];
+        output.write(&second).unwrap();
+        output.write(&second).unwrap();
+        output.finish().unwrap();
+        let manifest = output.manifest_path.clone();
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(folder.join("test-1.wav").exists());
+        assert!(folder.join("test-1-part001.wav").exists());
+        assert!(!folder.join("test-1.wav.part").exists());
+        assert!(!folder.join("test-1-part001.wav.part").exists());
+        let _ = std::fs::remove_dir_all(folder);
+    }
 }
 
 struct Span {

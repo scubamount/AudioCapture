@@ -5,20 +5,20 @@ Use separate controls to keep a recording, a live transcript, or both. Live tran
 ## Choose the sources
 
 1. Open the program or join the call.
-2. Select the program that carries the sound.
+2. Choose **Transcribe**, then **Live audio**, and open **Choose apps…** to select the program that carries the sound.
 3. Select a microphone if you want your side of the conversation.
 4. Check the source list.
-5. Open **Recording settings**. Choose your profile, recording mode, and output folder.
+5. Open **Recording options**. Choose your profile, recording mode, and output folder.
 
 Choose these recording settings before starting either activity. They stay fixed for the active capture session, even if you start with transcription alone.
 
-Open **Recording settings** or **Transcription settings** during a call to inspect the active values. Opening or closing either panel keeps both activities running.
+Open **Recording options** or **Transcript options** during a call to inspect the active values. Opening or closing either panel keeps both activities running.
 
 Choose a program in **Recent programs** and select **Use recent**. **Auto-select recent** in **Manage recent** can select a verified returning program. Check the sources before you start. If a program update or restart leaves the match uncertain, refresh and choose the intended process.
 
 ## Choose the endpoint
 
-Use a service that accepts multipart WAV uploads at `<base-url>/audio/transcriptions`. Open **Transcription settings** and enter the base URL and model. Use HTTPS for a remote endpoint. Use a loopback address for a local service. If the service requires a bearer token, enter the name of its environment variable. [Set a bearer token](../rust/README.md#set-a-bearer-token-for-the-session)
+Use a service that accepts multipart WAV uploads at `<base-url>/audio/transcriptions`. Open **Transcript options** (in **Live audio**) and enter the base URL and model. Use HTTPS for a remote endpoint. Use a loopback address for a local service. If the service requires a bearer token, enter the name of its environment variable. [Set a bearer token](../rust/README.md#set-a-bearer-token-for-the-session)
 
 Select **Load config…** to fill the transcription settings from a JSON file. Use **Save config…** to export the current fields. For a fresh extraction, put your `transcription.json` beside `audio-capture.exe` to load it at startup.
 
@@ -81,7 +81,7 @@ See the byte and duration results from paired runs with regular Opus, speech DTX
 
 ## Use finished files or refine speakers
 
-Select **Transcribe files…**. Use **Use an endpoint…** to submit finished files to the service from **Transcription settings**. Check the inputs and destination before you approve. With the default request limit, an active live transcript defers a pending batch against the same endpoint. [Endpoint batch commands](../rust/README.md#use-an-endpoint-for-completed-files)
+Choose **Transcribe**, then **Saved file**. Use **Use an endpoint…** to submit finished files to the service from **Transcript options**. Check the inputs and destination before you approve. With the default request limit, an active live transcript defers a pending batch against the same endpoint. [Endpoint batch commands](../rust/README.md#use-an-endpoint-for-completed-files)
 
 To pair an endpoint batch with a local speaker session, run the following command. Check the files and manifest in the preview before you approve.
 

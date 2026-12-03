@@ -36,10 +36,11 @@ const TOOLS: &[Tool] = &[
     Tool {
         group: "profile",
         name: "audio_capture_profile",
-        description: "List local speech models or import a model pack with an approved plan.",
+        description: "Check the English model, import its ZIP or folder, or approve its pinned public download.",
         fields: &[
             "operation",
             "source_dir",
+            "source_file",
             "plan_id",
             "approved",
             "idempotency_key",
@@ -51,7 +52,7 @@ const TOOLS: &[Tool] = &[
             },
             Action {
                 name: "preview",
-                required: &["operation", "source_dir"],
+                required: &["operation"],
             },
             Action {
                 name: "commit",
@@ -62,7 +63,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         group: "batch",
         name: "audio_capture_batch",
-        description: "Preview, start, or inspect local MP4 transcription. Commit requires explicit approval.",
+        description: "Preview, start, or inspect local transcription of one finished file. Ogg inputs must contain Opus audio. Commit requires explicit approval.",
         fields: &[
             "operation",
             "profile_id",
@@ -286,9 +287,10 @@ impl Tool {
                     "type":"array","minItems":1,"maxItems":1,"items":{"type":"string","minLength":1}
                 }),
                 "approved" => json!({"type":"boolean","const":true}),
-                "operation" => json!({
-                    "const":if self.group == "batch" {"transcribe"} else {"import_model"}
-                }),
+                "operation" if self.group == "profile" => {
+                    json!({"enum":["import_model","download_model"]})
+                }
+                "operation" => json!({"const":"transcribe"}),
                 "profile_id" => json!({"const":"local-whisper"}),
                 "offset" => json!({"type":"integer","minimum":0}),
                 "limit" => json!({"type":"integer","minimum":1,"maximum":100}),
@@ -297,11 +299,25 @@ impl Tool {
             ((*field).into(), schema)
         }));
         let variants: Vec<_> = self.actions.iter().map(|action| {
+            if self.group == "profile" && action.name == "preview" {
+                return json!({"properties":{"action":{"const":"preview"}},"required":action.required,
+                    "oneOf":[{"properties":{"operation":{"const":"import_model"}},"oneOf":[{"required":["source_dir"]},{"required":["source_file"]}]},
+                    {"properties":{"operation":{"const":"download_model"}},"not":{"anyOf":[{"required":["source_dir"]},{"required":["source_file"]},{"required":["url"]}]}}]});
+            }
             json!({"properties":{"action":{"const":action.name}},"required":action.required})
         }).collect();
+        let description = if self.group == "batch" {
+            format!(
+                "{} Supported extensions: .{}.",
+                self.description,
+                audio_capture::LOCAL_TRANSCRIPTION_EXTENSIONS.join(", .")
+            )
+        } else {
+            self.description.to_owned()
+        };
         json!({
             "name":self.name,
-            "description":self.description,
+            "description":description,
             "inputSchema":{
                 "type":"object",
                 "required":["schema_version","action"],

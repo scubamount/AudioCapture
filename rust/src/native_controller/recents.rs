@@ -33,6 +33,8 @@ pub(super) struct Recents {
     last_refresh: Option<Instant>,
     manual_choice: bool,
     unreadable_history: bool,
+    // The operator pressed Refresh while a scan that began earlier was running.
+    rescan: bool,
 }
 
 impl Recents {
@@ -74,6 +76,9 @@ impl Controller {
 
     pub(super) fn refresh_recent_sources(&mut self, view: &View) {
         self.status = REFRESHING.into();
+        // A scan already running began before this click and cannot list programs
+        // started since; queue one more instead of dropping the request.
+        self.recents.rescan |= self.recents.discovery.is_running();
         self.start_source_refresh();
         self.show_status(view);
     }
@@ -420,6 +425,10 @@ impl Controller {
             }
             return cleared;
         };
+        if std::mem::take(&mut self.recents.rescan) {
+            // Apply this earlier scan, and start the one the operator asked for.
+            self.start_source_refresh();
+        }
         let mut snapshot = match scan {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -429,7 +438,7 @@ impl Controller {
                 return true;
             }
         };
-        if self.status == REFRESHING {
+        if self.status == REFRESHING && !self.recents.discovery.is_running() {
             self.status.clear();
         }
         self.record_recent_use(view, &snapshot);

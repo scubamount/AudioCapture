@@ -243,11 +243,17 @@ impl Consumers {
         frame: u64,
         valid: usize,
     ) -> Result<(), String> {
+        let end = frame + valid as u64;
         if self.live.is_none() && self.recording.as_ref().is_none_or(|r| r.map.is_none()) {
+            // A later live interval can attach to this same recorder. Advance fault/recovery
+            // state on the render clock even when nobody currently wants gap/map notices.
+            for source in sources {
+                source.timing.advance_clock(frame, end);
+                source.timing.overflow = false;
+            }
             return Ok(());
         }
         let mut map_error = None;
-        let end = frame + valid as u64;
         let block = frame / BLOCK * BLOCK;
         let silence = [0.0f32; BLOCK as usize * 2];
         for (index, source) in sources.iter_mut().enumerate() {
@@ -255,6 +261,30 @@ impl Consumers {
             let data = source.pending.get(&block);
             let unavailable = source.unavailable_from;
             let tap = &mut self.live;
+            let starts_live = tap.as_ref().is_some_and(|(start, _)| *start == frame);
+            let (active_at_start, mut uncertain) = source.timing.advance_clock(frame, end);
+            while source
+                .timing
+                .spans
+                .front()
+                .is_some_and(|&(_, last)| last <= frame)
+            {
+                source.timing.spans.pop_front();
+                uncertain = Some(frame);
+            }
+            if std::mem::take(&mut source.timing.overflow) {
+                uncertain = Some(frame);
+            }
+            // Timing is a notice, not a gap. Deliver it before this source's PCM, including on
+            // a new tap whose predecessor already received the onset of the same fault.
+            if let (Some(at), Some((_, t))) = (
+                (starts_live && active_at_start)
+                    .then_some(frame)
+                    .or(uncertain),
+                tap.as_mut(),
+            ) {
+                t.uncertain(index, at);
+            }
             let mut map = self.recording.as_mut().and_then(|r| r.map.as_mut());
             let mut send = |first: u64, last: u64, gap: bool| -> Result<(), String> {
                 if first >= last {
@@ -286,20 +316,9 @@ impl Consumers {
                 }
                 Ok(())
             };
-            let mut uncertain = None;
             while let Some(&(first, last)) = source.timing.spans.front() {
                 if first >= end {
                     break;
-                }
-                if last == first {
-                    uncertain = Some(first.max(frame));
-                    source.timing.spans.pop_front();
-                    continue;
-                }
-                if last <= frame {
-                    uncertain = Some(frame);
-                    source.timing.spans.pop_front();
-                    continue;
                 }
                 send(position, first.min(end).max(position), false)?;
                 send(position.max(first), last.min(end), true)?;
@@ -310,14 +329,7 @@ impl Consumers {
                 source.timing.spans.pop_front();
             }
             send(position, end, false)?;
-            if source.timing.overflow {
-                uncertain = Some(frame);
-                source.timing.overflow = false;
-            }
             if let Some(observed_at) = uncertain {
-                if let Some((_, t)) = tap {
-                    t.uncertain(index, observed_at);
-                }
                 if let Some(m) = map {
                     if let Err(e) = m.uncertain(index, observed_at) {
                         map_error.get_or_insert(e);
@@ -331,37 +343,101 @@ impl Consumers {
 
 #[derive(Default)]
 pub(super) struct TimingNotices {
-    pub enabled: bool,
+    enabled: bool,
     spans: VecDeque<(u64, u64)>,
-    uncertain_run: bool,
+    // Capture drains ahead of the render cursor. Remember both fault and recovery edges so
+    // that a later clean packet cannot retroactively clear uncertainty at an earlier Start.
+    observed_at: Option<u64>,
+    rendered_uncertain: bool,
+    changes: VecDeque<(u64, bool)>,
     overflow: bool,
 }
 impl TimingNotices {
     pub fn enable(&mut self, enabled: bool) {
         if self.enabled && !enabled {
             self.spans.clear();
-            self.uncertain_run = false;
             self.overflow = false;
         }
         self.enabled = enabled;
     }
     pub fn observe(&mut self, frame: u64, event: capture::TimingEvent) {
+        let uncertain = event == capture::TimingEvent::Uncertain;
+        // An older good timestamp cannot clear a newer fault. A late fault, on the other hand,
+        // invalidates queued later recoveries: only a subsequent reliable packet can end it.
+        let late = self.observed_at.is_some_and(|last| frame < last);
+        if !late || uncertain {
+            if late {
+                let keep = self.changes.partition_point(|&(at, _)| at < frame);
+                self.changes.truncate(keep);
+            }
+            let was_uncertain = self
+                .changes
+                .back()
+                .map_or(self.rendered_uncertain, |&(_, state)| state);
+            if was_uncertain != uncertain && self.changes.len() == 64 {
+                // This source's transition history is no longer exact. Treat its outstanding
+                // render horizon as uncertain; only a later known recovery can clear it.
+                self.changes.clear();
+                self.rendered_uncertain = true;
+                self.overflow = true;
+            }
+            if was_uncertain != uncertain {
+                self.changes.push_back((frame, uncertain));
+            }
+        }
+        self.observed_at = Some(self.observed_at.map_or(frame, |last| last.max(frame)));
+        let capture::TimingEvent::KnownGap(count) = event else {
+            return;
+        };
         if !self.enabled {
-            self.uncertain_run = false;
             return;
         }
-        let was_uncertain = self.uncertain_run;
-        self.uncertain_run = event == capture::TimingEvent::Uncertain;
-        let notice = match event {
-            capture::TimingEvent::KnownGap(count) => (frame.saturating_sub(count), frame),
-            capture::TimingEvent::Uncertain if !was_uncertain => (frame, frame),
-            _ => return,
-        };
+        let notice = (frame.saturating_sub(count), frame);
         if self.spans.len() >= 64 {
             self.overflow = true;
             return;
         }
         let i = self.spans.partition_point(|old| *old <= notice);
         self.spans.insert(i, notice);
+    }
+
+    // Advance on the same absolute frame clock as the audio. At a fresh interval boundary,
+    // replay active uncertainty even when the original onset was consumed by the last tap.
+    fn advance_clock(&mut self, frame: u64, end: u64) -> (bool, Option<u64>) {
+        let mut onset = None;
+        let mut active_at_start = self.rendered_uncertain;
+        while let Some(&(at, uncertain)) = self.changes.front() {
+            if at >= end {
+                break;
+            }
+            self.changes.pop_front();
+            self.rendered_uncertain = uncertain;
+            if at <= frame {
+                active_at_start = uncertain;
+            }
+            if uncertain {
+                onset.get_or_insert(at.max(frame));
+            }
+        }
+        (active_at_start, onset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_fault_supersedes_a_buffered_recovery_until_a_new_reliable_packet() {
+        let mut timing = TimingNotices::default();
+        timing.observe(16, capture::TimingEvent::Uncertain);
+        assert_eq!(timing.advance_clock(0, 64), (false, Some(16)));
+        timing.observe(160, capture::TimingEvent::None);
+        timing.observe(80, capture::TimingEvent::Uncertain);
+        timing.observe(96, capture::TimingEvent::None);
+        assert_eq!(timing.advance_clock(64, 176), (true, None));
+        assert_eq!(timing.advance_clock(176, 192), (true, None));
+        timing.observe(192, capture::TimingEvent::None);
+        assert_eq!(timing.advance_clock(192, 256), (false, None));
     }
 }

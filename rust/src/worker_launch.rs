@@ -1,15 +1,17 @@
-//! Hidden recorder-to-worker transport. Only explicitly selected operations start a worker.
+//! Hidden recorder-to-worker transport. Workers that send audio anywhere or change settings
+//! start only on an explicit choice; bringing earlier recordings into the library starts itself.
+use audio_capture::catchup::{self, Progress};
 use audio_capture::transcription_config::{GUI_CONFIG_ENV, GUI_PID_ENV, TranscriptionConfig};
 use serde_json::Value;
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, SyncSender, TrySendError},
     thread,
 };
-use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, DETACHED_PROCESS};
 
 fn command() -> Result<Command, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -158,5 +160,113 @@ impl Drop for EndpointSession {
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
         }
+    }
+}
+
+/// The worker that brings earlier recordings and transcripts into the library. It reads
+/// the user's files in place, writes only the library and yields to everything else.
+pub(crate) struct CatchUp {
+    child: Child,
+    progress: Receiver<Progress>,
+}
+
+impl CatchUp {
+    /// `people` also builds voice evidence from what it brings in.
+    pub(crate) fn start(
+        target: &crate::native_live::ArchiveTarget,
+        people: bool,
+    ) -> Result<Self, String> {
+        let mut cmd = command()?;
+        cmd.creation_flags(DETACHED_PROCESS | BELOW_NORMAL_PRIORITY_CLASS)
+            .stdin(Stdio::null())
+            .args([catchup::COMMAND, "--json", "--existing-library"])
+            .arg(&target.path)
+            .arg("--archive-id")
+            .arg(&target.id);
+        if people {
+            cmd.arg("--people");
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Cannot start transcribe.exe beside Audio Capture. {e}"))?;
+        let output = child.stdout.take().ok_or("Missing worker output pipe")?;
+        let (send, progress) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                let Ok(line) = line else { break };
+                if let Some(step) = Progress::parse(&line)
+                    && send.send(step).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(Self { child, progress })
+    }
+
+    /// The newest queued step. Exit and stdout EOF can arrive on different ticks.
+    pub(crate) fn poll(&mut self) -> (Option<Progress>, bool) {
+        let mut newest = None;
+        loop {
+            match self.progress.try_recv() {
+                Ok(step) => newest = Some(step),
+                Err(mpsc::TryRecvError::Empty) => return (newest, false),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return (newest, matches!(self.child.try_wait(), Ok(Some(_))));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn stop(&mut self) -> std::io::Result<()> {
+        if self.child.try_wait()?.is_none() {
+            self.child.kill()?;
+            self.child.wait()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_child(child: Child) -> Self {
+        Self {
+            child,
+            progress: mpsc::channel().1,
+        }
+    }
+}
+
+impl Drop for CatchUp {
+    fn drop(&mut self) {
+        // Every item is committed whole, so the next run continues where this one stopped.
+        let _ = self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catch_up_delivers_last_row_even_when_stdout_lags_behind_process_exit() {
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let (send, progress) = mpsc::channel();
+        let mut job = CatchUp { child, progress };
+        send.send(Progress::default()).unwrap();
+        let (first, finished) = job.poll();
+        assert_eq!(first.unwrap().phase, catchup::Phase::Scanning);
+        assert!(!finished);
+
+        let last = Progress {
+            phase: catchup::Phase::Done,
+            recordings: 1,
+            ..Default::default()
+        };
+        send.send(last.clone()).unwrap();
+        drop(send);
+        assert_eq!(job.poll(), (Some(last), true));
     }
 }

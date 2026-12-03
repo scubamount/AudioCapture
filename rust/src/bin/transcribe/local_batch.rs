@@ -4,7 +4,7 @@ mod runner;
 mod storage;
 
 use crate::model_pack;
-use policy::{CANCEL, FETCH, IMPORT, PROFILE, Policy, STATUS, TRANSCRIBE};
+use policy::{CANCEL, DOWNLOAD, FETCH, IMPORT, PROFILE, Policy, STATUS, TRANSCRIBE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -13,6 +13,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use storage::{DirIdentity, Identity, dir_identity, id, read, valid_id, write};
 
 pub(super) use runner::run_job;
+
+/// Use the same held, resolved local directory for both model import entry points.
+pub(super) fn hold_model_source(path: &Path) -> std::result::Result<(File, PathBuf), String> {
+    storage::hold_dir(path)
+}
 
 #[derive(Debug)]
 struct Failure(i32, String);
@@ -55,18 +60,24 @@ enum Operation {
         source: PathBuf,
         identity: DirIdentity,
     },
+    ImportZip {
+        source: PathBuf,
+        identity: Identity,
+    },
+    Download,
 }
 impl Operation {
     fn group(&self) -> &'static str {
         match self {
             Self::Transcribe(_) => "batch",
-            Self::Import { .. } => "profile",
+            Self::Import { .. } | Self::ImportZip { .. } | Self::Download => "profile",
         }
     }
     fn permission(&self) -> &'static str {
         match self {
             Self::Transcribe(_) => TRANSCRIBE,
-            Self::Import { .. } => IMPORT,
+            Self::Import { .. } | Self::ImportZip { .. } => IMPORT,
+            Self::Download => DOWNLOAD,
         }
     }
     fn preview(&self) -> Value {
@@ -80,6 +91,12 @@ impl Operation {
                 json!({"operation":"import_model","provider":"local","source_dir":source,
                 "profile_id":PROFILE,"model_id":model_pack::MODEL_NAME,"model_revision":model_pack::REVISION})
             }
+            Self::ImportZip { source, .. } => json!({"operation":"import_model","provider":"local",
+                "source_file":source,"profile_id":PROFILE,"model_id":model_pack::MODEL_NAME,
+                "model_revision":model_pack::REVISION,"download_sha256":model_pack::PACK_SHA256}),
+            Self::Download => json!({"operation":"download_model","provider":"local",
+                "profile_id":PROFILE,"model_id":model_pack::MODEL_NAME,"model_revision":model_pack::REVISION,
+                "url":model_pack::download_url(),"download_bytes":model_pack::PACK_BYTES,"download_sha256":model_pack::PACK_SHA256}),
         }
     }
 }
@@ -181,16 +198,18 @@ fn execute(group: &str, action: &str, req: &Value) -> Result<Value> {
     }
     if (group, action) == ("diagnostics", "capabilities") {
         return Ok(
-            json!({"profile_id":PROFILE,"provider":"local","file_types":["mp4"],"sample_rate":16000,
+            json!({"profile_id":PROFILE,"provider":"local","file_types":audio_capture::LOCAL_TRANSCRIPTION_EXTENSIONS,"sample_rate":16000,
             "max_files":1,"max_active_jobs":MAX_ACTIVE_JOBS,"page_limit":100,"model_revision":model_pack::REVISION,
             "operations":{"batch":["preview","commit","status","list","cancel"],"transcript":["fetch"],
                 "profile":["model_list","preview","commit"],"diagnostics":["capabilities"]}}),
         );
     }
     if (group, action) == ("profile", "model_list") {
+        let readiness = model_pack::readiness();
         return Ok(
             json!({"models":[{"model_id":model_pack::MODEL_NAME,"revision":model_pack::REVISION,
-            "installed":model_pack::installed(),"profile_id":PROFILE,"provider":"local","language":"en",
+            "installed":readiness == "ready","readiness":readiness,"profile_id":PROFILE,"provider":"local","language":"en",
+            "download_bytes":model_pack::PACK_BYTES,"download_sha256":model_pack::PACK_SHA256,"download_url":model_pack::download_url(),
             "format":model_pack::MODEL_FORMAT,"license":model_pack::MODEL_LICENSE,
             "source":model_pack::MODEL_SOURCE,"weights_sha256":model_pack::WEIGHTS_SHA256}]}),
         );
@@ -239,16 +258,19 @@ fn preview(root: &Path, group: &str, req: &Value) -> Result<Value> {
                 .as_array()
                 .filter(|v| v.len() == 1)
                 .and_then(|v| v[0].as_str())
-                .ok_or_else(|| invalid("Select one completed MP4."))?;
+                .ok_or_else(|| invalid("Select one finished audio or video file."))?;
             policy.requested_input(Path::new(file))?;
             let (mut input, path, identity) = storage::open_input(Path::new(file))
-                .map_err(|_| invalid("Choose a readable, finished local MP4."))?;
+                .map_err(|_| invalid("Choose a readable, finished local file."))?;
             policy.input(&path)?;
-            if !path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
-            {
-                return Err(invalid("Choose an MP4 file."));
+            if !path.extension().is_some_and(|ext| {
+                audio_capture::LOCAL_TRANSCRIPTION_EXTENSIONS
+                    .iter()
+                    .any(|kind| ext.eq_ignore_ascii_case(kind))
+            }) {
+                return Err(invalid(
+                    "Choose a WAV, MP3, M4A, MP4, FLAC, or Ogg Opus file.",
+                ));
             }
             if !model_pack::installed() {
                 return Err(invalid(
@@ -279,6 +301,32 @@ fn preview(root: &Path, group: &str, req: &Value) -> Result<Value> {
                 output_identity: dir_identity(&output_handle)?,
                 model_revision: model_pack::REVISION.into(),
             })
+        }
+        ("profile", "download_model") => {
+            policy.allows(DOWNLOAD)?;
+            if req.get("source_dir").is_some()
+                || req.get("source_file").is_some()
+                || req.get("url").is_some()
+            {
+                return Err(invalid(
+                    "The download uses only the built-in English model URL.",
+                ));
+            }
+            Operation::Download
+        }
+        ("profile", "import_model") if req.get("source_file").is_some() => {
+            policy.allows(IMPORT)?;
+            if req.get("source_dir").is_some() {
+                return Err(invalid(
+                    "Choose a model ZIP or an extracted folder, not both.",
+                ));
+            }
+            let source = Path::new(field(req, "source_file")?);
+            policy.requested_input(source)?;
+            let (_, source, identity) = storage::open_input(source)
+                .map_err(|_| invalid("Choose a readable local model ZIP."))?;
+            policy.input(&source)?;
+            Operation::ImportZip { source, identity }
         }
         ("profile", "import_model") => {
             policy.allows(IMPORT)?;
@@ -341,6 +389,15 @@ fn prepare_operation(operation: &Operation, policy: &Policy) -> Result<Vec<File>
                 return Err(invalid("Import the approved local model before you start."));
             }
             Ok(vec![file, folder])
+        }
+        Operation::Download => Ok(Vec::new()),
+        Operation::ImportZip { source, identity } => {
+            let (file, actual, current) = storage::open_input(source)?;
+            policy.input(&actual)?;
+            if &actual != source || &current != identity {
+                return Err(invalid("The model ZIP changed. Preview it again."));
+            }
+            Ok(vec![file])
         }
         Operation::Import { source, identity } => {
             let (dir, actual) = storage::hold_dir(source)?;
@@ -469,7 +526,7 @@ fn commit(root: &Path, group: &str, req: &Value) -> Result<Value> {
     if plan.expires_at < now() {
         return Err(invalid("The preview expired. Request a new preview."));
     }
-    let _approved_handles = prepare_operation(&plan.operation, &policy)?;
+    let approved_handles = prepare_operation(&plan.operation, &policy)?;
     let admission = storage::lock(&root.join("control.lock"))?;
     // Revocation and acceptance serialize here, after checking the held media.
     policy::grant(root, &reference)?.allows(plan.operation.permission())?;
@@ -521,6 +578,18 @@ fn commit(root: &Path, group: &str, req: &Value) -> Result<Value> {
             drop(admission);
             model_pack::install(source)?;
         }
+        Operation::ImportZip { .. } => {
+            drop(admission);
+            let file = approved_handles
+                .into_iter()
+                .next()
+                .ok_or_else(|| invalid("Missing approved model ZIP handle."))?;
+            model_pack::install_zip(file)?;
+        }
+        Operation::Download => {
+            drop(admission);
+            model_pack::download()?;
+        }
     }
     if let Operation::Transcribe(_) = &plan.operation {
         let dir = root.join("jobs").join(&plan.resource_id);
@@ -543,7 +612,7 @@ fn commit(root: &Path, group: &str, req: &Value) -> Result<Value> {
 fn commit_result(plan: &Plan) -> Value {
     match &plan.operation {
         Operation::Transcribe(_) => json!({"batch_id":plan.resource_id,"state":"accepted"}),
-        Operation::Import { .. } => {
+        Operation::Import { .. } | Operation::ImportZip { .. } | Operation::Download => {
             json!({"model_id":model_pack::MODEL_NAME,"revision":model_pack::REVISION,"state":"installed"})
         }
     }
@@ -738,7 +807,10 @@ mod tests {
     #[test]
     fn advertises_only_implemented_offline_operations_and_bounded_pages() {
         let result = dispatch("diagnostics", "capabilities", &json!({"schema_version":1})).unwrap();
-        assert_eq!(result["file_types"], json!(["mp4"]));
+        assert_eq!(
+            result["file_types"],
+            json!(["wav", "mp3", "m4a", "mp4", "flac", "opus", "ogg"])
+        );
         assert_eq!(result["ok"], true);
         assert!(page(&json!({"limit":101})).is_err());
         assert!(page(&json!({"offset":-1})).is_err());

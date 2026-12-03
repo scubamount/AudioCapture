@@ -1,6 +1,7 @@
 //! Per-interval, crash-recoverable live transcripts. The journal is the source
 //! of truth. Each checkpoint covers only fully synchronized journal and TXT bytes.
 mod alignment;
+mod draft;
 mod journal;
 mod publish;
 mod storage;
@@ -56,6 +57,7 @@ pub(crate) struct LiveCache {
     state: Checkpoint,
     alignment: alignment::Alignment,
     preview: Option<String>,
+    draft: Option<draft::Draft>,
     // After a partial write, only recovery may use the previous durable checkpoint.
     poisoned: bool,
 }
@@ -97,7 +99,7 @@ impl LiveCache {
         };
         storage::create_file(&owner.path.join(JOURNAL))?;
         storage::create_file(&owner.path.join(PARTIAL))?;
-        let state = Checkpoint::default();
+        let state = Checkpoint::new_interval();
         write_json(&owner.path, CHECKPOINT, &state)?;
         write_json(&owner.path, META, &meta)?;
         let mut cache = Self {
@@ -108,6 +110,7 @@ impl LiveCache {
             poisoned: false,
             alignment: alignment::Alignment::default(),
             preview: None,
+            draft: Some(draft::Draft::default()),
         };
         cache.append(Event::Begin {
             schema: SCHEMA,
@@ -150,6 +153,7 @@ impl LiveCache {
             poisoned: false,
             alignment: alignment::Alignment::default(),
             preview: None,
+            draft: None,
         };
         if !already_published && replay {
             cache.replay_tail()?;
@@ -158,8 +162,19 @@ impl LiveCache {
     }
 
     pub(crate) fn partial_path(&self) -> PathBuf {
+        self.draft
+            .as_ref()
+            .and_then(|draft| draft.readable_path(&self.meta))
+            .unwrap_or_else(|| self.recovery_text_path())
+    }
+
+    fn recovery_text_path(&self) -> PathBuf {
         self.owner.path.join(PARTIAL)
     }
+    pub(crate) fn take_preview(&mut self) -> Option<String> {
+        self.preview.take()
+    }
+    #[cfg(test)]
     pub(crate) fn last_preview(&self) -> Option<&str> {
         self.preview.as_deref()
     }
@@ -272,6 +287,14 @@ impl LiveCache {
     }
 
     pub(crate) fn finish(&mut self, cutoff: u64, incomplete: bool) -> Result<PathBuf> {
+        self.finish_publication(cutoff, incomplete).map(|p| p.text)
+    }
+
+    pub(super) fn finish_publication(
+        &mut self,
+        cutoff: u64,
+        incomplete: bool,
+    ) -> Result<publish::Finished> {
         if !self.state.sealed {
             for row in self.state.pending.values().cloned().collect::<Vec<_>>() {
                 self.append(Event::Gap {
@@ -292,6 +315,7 @@ impl LiveCache {
     fn discard_owned(&mut self) -> Result<()> {
         // Never recurse, even for a directory with a verified manifest. Files
         // that we did not create must survive cleanup.
+        draft::clear(&self.owner.path, &self.meta, false)?;
         self.clear_stages()?;
         for name in [
             PARTIAL,

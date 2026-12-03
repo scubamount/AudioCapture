@@ -1,0 +1,11 @@
+# Native subset of Alkove v0.6.0. See UPSTREAM.json for file and revision provenance.
+[workspace]
+members = ["crates/engine", "crates/core"]
+resolver = "2"
+
+[workspace.package]
+version = "0.6.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/alkove-ai/alkove"

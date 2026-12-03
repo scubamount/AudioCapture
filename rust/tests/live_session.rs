@@ -444,6 +444,7 @@ fn config(folder: PathBuf, sources: &[Process; 2]) -> Config {
         separate: true,
         mixed: false,
         skip_silence: true,
+        segment_seconds: 300,
         monitor: None,
         monitor_only: false,
     }

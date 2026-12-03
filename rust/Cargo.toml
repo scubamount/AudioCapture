@@ -1,15 +1,23 @@
 [package]
 name = "audio-capture"
-version = "2.2.1"
+version = "2.3.0"
 edition = "2024"
 default-run = "audio-capture"
 publish = false
 description = "Windows process and microphone audio recorder"
 
+[features]
+default = []
+native-speech = ["dep:sherpa-onnx"]
+
 [dependencies]
+alkove-core = { path = "vendor/alkove/crates/core", version = "=0.6.0" }
+alkove-engine = { path = "vendor/alkove/crates/engine", version = "=0.6.0" }
 candle-core = { version = "=0.11.1", default-features = false }
 candle-nn = { version = "=0.11.1", default-features = false }
 candle-transformers = { version = "=0.11.1", default-features = false }
+raw-window-handle = "0.6"
+rayon = "1.12"
 rustfft = "6"
 tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
 opus = "0.4"
@@ -17,11 +25,16 @@ ogg = "0.9"
 libflac-sys = { version = "0.3.4", default-features = false, features = ["build-flac"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled-full"] }
+sha2 = "0.10"
+zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+sherpa-onnx = { version = "2.0.3", optional = true, default-features = false, features = ["shared"] }
 rfd = { version = "0.15", default-features = false }
+unicode-segmentation = "=1.13.3"
 wasapi = "0.27"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_ToolHelp", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Threading", "Win32_Security"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_ToolHelp", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Threading", "Win32_Security"] }
 windows-core = "0.62"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_Media_Audio"] }
 
 [profile.release]
 strip = "symbols"

@@ -1,21 +1,29 @@
-//! Native Windows controls and message dispatch for the recorder.
+//! Native Windows controls, navigation and message dispatch for the main window.
+pub(crate) mod library_setup;
+mod transcribe_style;
+#[cfg(test)]
+mod workspace_pixels;
+
 use crate::{
     native_controller::{Controller, TRANSCRIPTION_SETUP_NEEDED},
     native_layout,
 };
-use audio_capture::live_wire::{QUALIFIED_LIVE_GATE, QUALIFIED_LIVE_SPEAKERS};
 use audio_capture::transcription_config::{MAX_ENDPOINT_UNITS, MAX_FIELD_UNITS, MAX_PATH_UNITS};
+use audio_capture::{
+    archive_window,
+    live_wire::{QUALIFIED_LIVE_GATE, QUALIFIED_LIVE_SPEAKERS},
+};
 use std::{
-    cell::Cell,
-    collections::HashMap,
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
-        COLOR_WINDOW, CreateFontW, DeleteObject, HFONT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
-        RedrawWindow, ScreenToClient, UpdateWindow,
+        COLOR_WINDOW, CreateFontW, DeleteObject, HFONT, InvalidateRect, RDW_ALLCHILDREN, RDW_ERASE,
+        RDW_INVALIDATE, RedrawWindow, ScreenToClient, UpdateWindow,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -24,9 +32,12 @@ use windows_sys::Win32::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
             SetProcessDpiAwarenessContext,
         },
-        Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled, SetFocus},
+        Input::KeyboardAndMouse::{
+            GetFocus, IsWindowEnabled, SetFocus, VK_DOWN, VK_END, VK_HOME, VK_NEXT, VK_PRIOR, VK_UP,
+        },
         Shell::{
-            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+            DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+            SetWindowSubclass, Shell_NotifyIconW,
         },
         WindowsAndMessaging::*,
     },
@@ -65,19 +76,15 @@ pub const SILENCE: i32 = 130;
 pub const FOLDER_LABEL: i32 = 131;
 pub const FOLDER: i32 = 132;
 pub const BROWSE: i32 = 133;
-pub const START: i32 = 134;
 pub const PAUSE: i32 = 135;
-pub const STOP: i32 = 136;
 pub const STATUS: i32 = 137;
 pub const LEVELS_LABEL: i32 = 138;
 pub const LEVELS: i32 = 139;
 pub const MARK: i32 = 140;
-pub const TRANSCRIBE_FILES: i32 = 141;
 pub const PROFILE_LABEL: i32 = 142;
 pub const PROFILE: i32 = 143;
 pub const PROFILE_HELP: i32 = 144;
 pub const LIVE_TOGGLE: i32 = 145;
-pub const STOP_BOTH: i32 = 146;
 pub const LIVE_STATUS: i32 = 147;
 pub const LIVE_PREVIEW: i32 = 148;
 pub const LIVE_ENDPOINT: i32 = 149;
@@ -91,7 +98,6 @@ pub const LIVE_OPEN_FOLDER: i32 = 156;
 pub const LIVE_CANCEL_PENDING: i32 = 157;
 pub const LIVE_OUTPUT_DIR: i32 = 158;
 pub const LIVE_BROWSE: i32 = 159;
-pub const BATCH_MANAGE: i32 = 160;
 pub const RECENT_PICKER: i32 = 161;
 pub const USE_RECENT: i32 = 162;
 pub const FORGET_RECENT: i32 = 163;
@@ -99,9 +105,7 @@ pub const CLEAR_RECENT: i32 = 164;
 pub const AUTO_SELECT_RECENT: i32 = 165;
 pub const SOURCE_SUMMARY: i32 = 166;
 pub const SOURCES_SECTION: i32 = 167;
-pub const RECORDING_SECTION: i32 = 168;
-pub const LIVE_SECTION: i32 = 169;
-pub const BATCH_SECTION: i32 = 170;
+pub const KEEP_SECTION: i32 = 169;
 pub const SELECT_PROGRAMS: i32 = 171;
 pub const RECENT_OPTIONS: i32 = 172;
 pub const RECORDING_SETTINGS: i32 = 173;
@@ -113,6 +117,7 @@ pub const LIVE_SPEAKER_CONFIG_LABEL: i32 = 178;
 pub const LIVE_OUTPUT_DIR_LABEL: i32 = 179;
 pub const LIVE_PREVIEW_LABEL: i32 = 180;
 pub const RECENT_LABEL: i32 = 181;
+pub const RECONNECT: i32 = 189;
 pub const RECORDING_SETTINGS_SECTION: i32 = 182;
 pub const TRANSCRIPTION_SETTINGS_SECTION: i32 = 183;
 pub const RECORDING_STATUS_LABEL: i32 = 184;
@@ -145,8 +150,81 @@ pub const ENDPOINT_REPLY: i32 = 211;
 pub const ENDPOINT_SEND: i32 = 212;
 pub const ENDPOINT_CLOSE: i32 = 213;
 pub const LOCAL_PREVIOUS: i32 = 214;
+pub const JUMP_TO_LIVE: i32 = 216;
+pub const LOCAL_DOWNLOAD: i32 = 217;
+pub const LOCAL_RECHECK: i32 = 218;
+
+pub const LOCAL_MORE: i32 = 219;
+pub const LOCAL_TITLE: i32 = 220;
+pub const LOCAL_KICKER: i32 = 221;
+pub const LOCAL_HINT: i32 = 222;
+pub const LOCAL_SERVER_NOTE: i32 = 223;
+pub const LOCAL_FILE_SECTION: i32 = 224;
+pub const LOCAL_FORMATS: i32 = 225;
+pub const LOCAL_LIVE_AUDIO: i32 = 226;
+pub const LIVE_LOCAL_TITLE: i32 = 227;
+pub const LOCAL_OUTPUT_SUMMARY: i32 = 228;
+pub const LOCAL_OUTPUT_EDIT: i32 = 229;
+pub const LIVE_LOCAL_HINT: i32 = 230;
+pub const LIVE_FILE_MODE: i32 = 231;
+
+pub const LIVE_CONSENT: i32 = 240;
+pub const LIVE_SCOPE: i32 = 241;
+pub const LIVE_PEOPLE: i32 = 242;
+pub const LIVE_DETAILS: i32 = 243;
+pub const LIBRARY_SETUP: i32 = 244;
+pub const LIVE_SERVER: i32 = 245;
+pub const LIVE_TEXT: i32 = 246;
+pub const LIVE_AUDIO: i32 = 247;
+pub const LIVE_STOP: i32 = 248;
+
+pub const NAV_TRANSCRIBE: i32 = 260;
+pub const NAV_RECORDINGS: i32 = 261;
+pub const NAV_SEARCH: i32 = 262;
+pub const NAV_PEOPLE: i32 = 263;
+pub const NAV_TOPICS: i32 = 264;
+/// Navigation in reading order; F1–F5 open the first five pages.
+pub const NAV: &[i32] = &[
+    NAV_TRANSCRIBE,
+    NAV_RECORDINGS,
+    NAV_SEARCH,
+    NAV_PEOPLE,
+    NAV_TOPICS,
+    LIBRARY_SETUP,
+];
+// The library pages, in the order of `archive_window::VIEWS`.
+const LIBRARY_PAGES: [i32; 4] = [NAV_RECORDINGS, NAV_SEARCH, NAV_PEOPLE, NAV_TOPICS];
+// Members of LOCAL_PANEL that the live page shows as well.
+const SHARED: &[i32] = &[
+    LOCAL_KICKER,
+    LOCAL_LIVE_AUDIO,
+    LIVE_FILE_MODE,
+    LOCAL_MODEL_LABEL,
+    LOCAL_MODEL,
+    LOCAL_DOWNLOAD,
+    LOCAL_IMPORT,
+];
+const MODEL_STATUS: &[i32] = &[LOCAL_MODEL_LABEL, LOCAL_MODEL, LOCAL_DOWNLOAD, LOCAL_IMPORT];
+const RECORDING_READOUT: &[i32] = &[RECORDING_STATUS_LABEL, STATUS, LEVELS_LABEL, LEVELS];
 
 pub const LOCAL_PANEL: &[i32] = &[
+    LOCAL_LIVE_AUDIO,
+    LIVE_FILE_MODE,
+    LOCAL_OUTPUT_SUMMARY,
+    LOCAL_OUTPUT_EDIT,
+    LOCAL_MORE,
+    LOCAL_TITLE,
+    LOCAL_KICKER,
+    LOCAL_HINT,
+    LOCAL_SERVER_NOTE,
+    LOCAL_FILE_SECTION,
+    LOCAL_FORMATS,
+    LOCAL_MODEL_LABEL,
+    LOCAL_MODEL,
+    LOCAL_DOWNLOAD,
+    LOCAL_IMPORT,
+    LOCAL_MODEL_BROWSE,
+    LOCAL_RECHECK,
     LOCAL_INPUT_LABEL,
     LOCAL_INPUT,
     LOCAL_INPUT_BROWSE,
@@ -162,10 +240,6 @@ pub const LOCAL_PANEL: &[i32] = &[
     LOCAL_REVIEW,
     LOCAL_PREVIOUS,
     LOCAL_NEXT,
-    LOCAL_MODEL_LABEL,
-    LOCAL_MODEL,
-    LOCAL_MODEL_BROWSE,
-    LOCAL_IMPORT,
     ENDPOINT_FILES,
     ENDPOINT_QUEUE,
     ENDPOINT_REPLY_LABEL,
@@ -180,17 +254,35 @@ const STATIC_LITERAL: u32 = 0x0080;
 const STATIC_ELLIPSIS: u32 = 0x4000;
 const CLICKED: u16 = 0;
 const HEADINGS: &[i32] = &[
+    LOCAL_KICKER,
+    LOCAL_FILE_SECTION,
+    LOCAL_MODEL_LABEL,
+    LOCAL_STATUS_LABEL,
+    LOCAL_REVIEW_LABEL,
     SOURCES_SECTION,
-    RECORDING_SECTION,
-    LIVE_SECTION,
-    BATCH_SECTION,
+    KEEP_SECTION,
+    LIVE_PREVIEW_LABEL,
+    LIVE_STATUS_LABEL,
+    RECORDING_STATUS_LABEL,
+    LEVELS_LABEL,
     RECORDING_SETTINGS_SECTION,
     TRANSCRIPTION_SETTINGS_SECTION,
 ];
 
-const PROGRAM_CONTROLS: &[i32] = &[PROCESS_LABEL, PROCESS_LIST, REFRESH, FILTER, SYSTEM];
+const PROGRAM_CONTROLS: &[i32] = &[
+    PROCESS_LABEL,
+    PROCESS_LIST,
+    REFRESH,
+    RECONNECT,
+    FILTER,
+    SYSTEM,
+    RECENT_LABEL,
+    RECENT_PICKER,
+    USE_RECENT,
+    RECENT_OPTIONS,
+];
 // Keep focus on the disclosure buttons when the user collapses a section.
-const RECENT_CONTROLS: &[i32] = &[FORGET_RECENT, CLEAR_RECENT, AUTO_SELECT_RECENT];
+const RECENT_CONTROLS: &[i32] = &[AUTO_SELECT_RECENT, FORGET_RECENT, CLEAR_RECENT];
 const RECORDING_CONTROLS: &[i32] = &[
     RECORDING_SETTINGS_SECTION,
     PROFILE_LABEL,
@@ -225,6 +317,7 @@ const RECORDING_CONTROLS: &[i32] = &[
 ];
 const TRANSCRIPTION_CONTROLS: &[i32] = &[
     TRANSCRIPTION_SETTINGS_SECTION,
+    LIVE_SERVER,
     LOAD_LIVE_CONFIG,
     SAVE_LIVE_CONFIG,
     LIVE_ENDPOINT_LABEL,
@@ -284,16 +377,147 @@ fn focus_scroll(scroll: i32, top: i32, bottom: i32, height: i32) -> i32 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    /// Capture sources now: a live transcript, a recording, or both.
+    Live,
+    /// Transcribe a finished file.
+    Transcribe,
+    /// The library pages that `archive_window` draws.
+    Archive,
+    Settings,
+}
+
+impl Page {
+    fn includes(self, id: i32) -> bool {
+        if NAV.contains(&id) {
+            return true;
+        }
+        match self {
+            Self::Archive | Self::Settings => false,
+            Self::Transcribe => LOCAL_PANEL.contains(&id),
+            Self::Live => !LOCAL_PANEL.contains(&id) || SHARED.contains(&id),
+        }
+    }
+}
+
+thread_local! {
+    // Painting reads the selected entry and must not borrow the Window.
+    static NAV_CURRENT: Cell<i32> = const { Cell::new(NAV_TRANSCRIBE) };
+    // What the background import is doing, shown under the navigation list.
+    static LIBRARY_STATUS: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
 pub struct View {
     pub hwnd: HWND,
     controls: HashMap<i32, HWND>,
+    page: Cell<Page>,
+    hidden: RefCell<HashSet<i32>>,
     layout_dirty: Cell<bool>,
+    scope_height: Cell<Option<(i32, u32, i32)>>,
     show_live_settings: Cell<bool>,
+    library_dirty: Cell<bool>,
 }
 
 impl View {
+    #[cfg(test)]
+    pub fn headless() -> Self {
+        Self {
+            hwnd: null_mut(),
+            controls: HashMap::new(),
+            page: Cell::new(Page::Live),
+            hidden: RefCell::default(),
+            layout_dirty: Cell::new(false),
+            scope_height: Cell::new(None),
+            show_live_settings: Cell::new(false),
+            library_dirty: Cell::new(false),
+        }
+    }
+
+    /// Show one sentence about the background import; empty clears it.
+    pub(crate) fn show_library_status(&self, text: &str) {
+        let changed = LIBRARY_STATUS.with_borrow_mut(|shown| {
+            let changed = shown != text;
+            if changed {
+                text.clone_into(shown);
+            }
+            changed
+        });
+        if changed && !self.hwnd.is_null() {
+            unsafe { InvalidateRect(self.hwnd, null(), 1) };
+        }
+    }
+
+    /// The library gained entries: its visible page reloads at the next refresh.
+    pub(crate) fn library_changed(&self) {
+        self.library_dirty.set(true);
+    }
+
     pub fn get(&self, id: i32) -> HWND {
         self.controls.get(&id).copied().unwrap_or(null_mut())
+    }
+
+    pub(crate) fn show_scope(&self, value: &str) {
+        self.caption(LIVE_SCOPE, value);
+        self.scope_height.set(None);
+        self.layout_dirty.set(true);
+        self.announce_status(LIVE_SCOPE);
+    }
+
+    pub(crate) fn measure_scope(&self, logical_width: i32, dpi: u32) -> i32 {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetDC, GetTextMetricsW, ReleaseDC, SelectObject, TEXTMETRICW,
+        };
+        if let Some((w, d, height)) = self.scope_height.get()
+            && w == logical_width
+            && d == dpi
+        {
+            return height;
+        }
+        let width = ((i64::from(logical_width) * i64::from(dpi) + 48) / 96).max(1) as i32;
+        let control = self.get(LIVE_SCOPE);
+        let height = unsafe {
+            let mut bounds: RECT = zeroed();
+            GetWindowRect(control, &mut bounds);
+            if bounds.right - bounds.left != width {
+                // Ask the EDIT itself how it wraps paths and Unicode at the real width.
+                SetWindowPos(
+                    control,
+                    null_mut(),
+                    0,
+                    0,
+                    width,
+                    (bounds.bottom - bounds.top).max(30),
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
+                );
+            }
+            let lines = SendMessageW(control, 0x00ba /* EM_GETLINECOUNT */, 0, 0).max(1) as i64;
+            let dc = GetDC(control);
+            let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
+            let old = if dc.is_null() || font.is_null() {
+                null_mut()
+            } else {
+                SelectObject(dc, font)
+            };
+            let mut metrics: TEXTMETRICW = zeroed();
+            let line_height = if !dc.is_null() && GetTextMetricsW(dc, &mut metrics) != 0 {
+                i64::from(metrics.tmHeight)
+            } else {
+                (i64::from(dpi) * 17 + 95) / 96
+            };
+            if !old.is_null() {
+                SelectObject(dc, old);
+            }
+            if !dc.is_null() {
+                ReleaseDC(control, dc);
+            }
+            // Lengthy source lists remain fully keyboard-readable in the scrolling
+            // edit without pushing the adjacent consent and Stop off an entire page.
+            ((lines * line_height * 96 + i64::from(dpi) - 1) / i64::from(dpi) + 12).clamp(56, 300)
+                as i32
+        };
+        self.scope_height.set(Some((logical_width, dpi, height)));
+        height
     }
     pub fn place(&self, id: i32, x: i32, y: i32, w: i32, h: i32) {
         let combo = [
@@ -315,12 +539,12 @@ impl View {
         unsafe {
             SetWindowPos(
                 self.get(id),
-                null_mut(),
+                HWND_BOTTOM,
                 x,
                 y,
                 w.max(1),
                 height,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                SWP_NOACTIVATE | SWP_NOCOPYBITS,
             );
         }
     }
@@ -328,9 +552,23 @@ impl View {
         unsafe { (GetWindowLongPtrW(self.get(id), GWL_STYLE) as u32 & WS_VISIBLE) != 0 }
     }
 
+    pub fn local_live_page(&self) -> bool {
+        self.page.get() == Page::Live
+    }
+
     pub fn set_visible(&self, id: i32, visible: bool) {
-        if self.visible(id) != visible {
-            unsafe { ShowWindow(self.get(id), if visible { SW_SHOWNA } else { SW_HIDE }) };
+        if visible {
+            self.hidden.borrow_mut().remove(&id);
+        } else {
+            self.hidden.borrow_mut().insert(id);
+        }
+        self.apply_visibility(id);
+    }
+
+    fn apply_visibility(&self, id: i32) {
+        let show = self.page.get().includes(id) && !self.hidden.borrow().contains(&id);
+        if self.visible(id) != show {
+            unsafe { ShowWindow(self.get(id), if show { SW_SHOWNA } else { SW_HIDE }) };
             self.layout_dirty.set(true);
         }
     }
@@ -369,43 +607,76 @@ impl View {
 
 struct Window {
     view: View,
+    last_transcribe_page: Page,
+    archive: HWND,
     controller: Controller,
     scroll: i32,
     content: i32,
     font: HFONT,
     heading_font: HFONT,
+    title_font: HFONT,
     tray: bool,
     programs_open: bool,
     recent_open: bool,
     recording_open: bool,
     transcription_open: bool,
     recording_controls: Option<([u16; 32], [u16; 32])>,
-    transcription_controls: Option<([u16; 32], bool, bool)>,
+    transcription_controls: Option<([u16; 32], bool, bool, bool)>,
 }
 
 impl Window {
+    fn transcription_entry(&self) -> Page {
+        if self.controller.live_active() {
+            Page::Live
+        } else {
+            self.last_transcribe_page
+        }
+    }
+
+    fn source_picker_caption(&self) -> &'static str {
+        if self.programs_open {
+            "Done choosing apps"
+        } else {
+            "Choose apps…"
+        }
+    }
+
+    fn select_nav(&self, id: i32) {
+        if NAV_CURRENT.replace(id) != id {
+            for item in NAV {
+                unsafe { InvalidateRect(self.view.get(*item), null(), 0) };
+            }
+        }
+    }
+
     unsafe fn update_font(&mut self) {
         let dpi = unsafe { GetDpiForWindow(self.view.hwnd) }.max(96);
         let font = ui_font(dpi, 9, 400);
         let heading_font = ui_font(dpi, 10, 600);
         if !font.is_null() {
+            let title_font = ui_font(dpi, 23, 600);
             for (id, hwnd) in &self.view.controls {
-                let control_font = if HEADINGS.contains(id) && !heading_font.is_null() {
-                    heading_font
-                } else {
-                    font
-                };
+                let control_font =
+                    if matches!(*id, LOCAL_TITLE | LIVE_LOCAL_TITLE) && !title_font.is_null() {
+                        title_font
+                    } else if HEADINGS.contains(id) && !heading_font.is_null() {
+                        heading_font
+                    } else {
+                        font
+                    };
                 unsafe {
                     SendMessageW(*hwnd, WM_SETFONT, control_font as usize, 1);
                 }
             }
-            for old in [self.font, self.heading_font] {
+            audio_capture::archive_window::controls::fit_list_rows(self.view.get(PROCESS_LIST));
+            for old in [self.font, self.heading_font, self.title_font] {
                 if !old.is_null() {
                     unsafe { DeleteObject(old as _) };
                 }
             }
             self.font = font;
             self.heading_font = heading_font;
+            self.title_font = title_font;
         } else if !heading_font.is_null() {
             unsafe { DeleteObject(heading_font as _) };
         }
@@ -423,12 +694,13 @@ impl Window {
 
     fn update_activity_visibility(&self) {
         for id in [
+            LIVE_STOP,
             PAUSE,
             MARK,
-            STOP_BOTH,
             LIVE_CANCEL_PENDING,
             LIVE_OPEN_TEXT,
             LIVE_OPEN_FOLDER,
+            JUMP_TO_LIVE,
         ] {
             let enabled = unsafe { IsWindowEnabled(self.view.get(id)) != 0 };
             self.view.set_visible(id, enabled);
@@ -438,11 +710,15 @@ impl Window {
     }
 
     fn announce_activity_changes(&mut self) {
-        let recording = (self.view.read_caption(START), self.view.read_caption(PAUSE));
+        let recording = (
+            self.view.read_caption(LIVE_STOP),
+            self.view.read_caption(PAUSE),
+        );
         let transcription = (
             self.view.read_caption(LIVE_TOGGLE),
             self.view.visible(LIVE_CANCEL_PENDING),
             self.view.visible(LIVE_OPEN_TEXT),
+            self.view.visible(JUMP_TO_LIVE),
         );
         if self
             .recording_controls
@@ -466,47 +742,136 @@ impl Window {
         self.view.caption(
             TRANSCRIPTION_SETTINGS,
             if open {
-                "Hide transcription settings"
+                "Hide transcript options"
             } else {
-                "Transcription settings"
+                "Transcript options"
             },
         );
     }
 
-    unsafe fn command(&mut self, id: i32, notification: u16) {
-        let focus = match (id, notification) {
-            (TRANSCRIBE_FILES | BATCH_MANAGE, CLICKED) => {
-                let open = id == BATCH_MANAGE || !self.view.visible(LOCAL_INPUT);
-                self.view.set_panel(LOCAL_PANEL, open);
-                self.controller
-                    .local_panel(&self.view, open, id == BATCH_MANAGE);
-                self.view.caption(
-                    TRANSCRIBE_FILES,
-                    if open {
-                        "Hide file transcription"
+    unsafe fn navigate(&mut self, page: Page) {
+        if page == Page::Archive && self.archive.is_null() {
+            match archive_window::open_window(self.view.hwnd) {
+                Ok(pane) => self.archive = pane,
+                Err(error) => unsafe {
+                    MessageBoxW(
+                        self.view.hwnd,
+                        wide(&format!("The library could not be opened: {error}")).as_ptr(),
+                        wide("Audio Capture").as_ptr(),
+                        MB_OK | MB_ICONERROR,
+                    );
+                    return self.navigate(self.last_transcribe_page);
+                },
+            }
+        }
+        if page == Page::Settings
+            && let Err(error) = self.controller.show_library_setup(&self.view)
+        {
+            unsafe {
+                MessageBoxW(
+                    self.view.hwnd,
+                    wide(&error).as_ptr(),
+                    wide("Settings").as_ptr(),
+                    MB_OK | MB_ICONERROR,
+                )
+            };
+            return;
+        }
+        let previous = self.view.page.replace(page);
+        if page == Page::Archive {
+            if let Some(index) = archive_window::current_view(self.archive) {
+                self.select_nav(LIBRARY_PAGES[index]);
+            }
+        } else if page == Page::Settings {
+            self.select_nav(LIBRARY_SETUP);
+        } else {
+            self.last_transcribe_page = page;
+            self.select_nav(NAV_TRANSCRIBE);
+        }
+        self.view
+            .caption(SELECT_PROGRAMS, self.source_picker_caption());
+        for &id in self.view.controls.keys() {
+            self.view.apply_visibility(id);
+        }
+        if !self.archive.is_null() {
+            unsafe {
+                ShowWindow(
+                    self.archive,
+                    if page == Page::Archive {
+                        SW_SHOWNA
                     } else {
-                        "Transcribe files…"
+                        SW_HIDE
                     },
-                );
-                Some(if open && id == BATCH_MANAGE {
-                    LOCAL_STATUS
-                } else if open {
-                    LOCAL_INPUT
+                )
+            };
+        }
+        let settings = library_setup::pane(self.view.hwnd);
+        if !settings.is_null() {
+            unsafe {
+                ShowWindow(
+                    settings,
+                    if page == Page::Settings {
+                        SW_SHOWNA
+                    } else {
+                        SW_HIDE
+                    },
+                )
+            };
+        }
+        if previous != page {
+            self.scroll = 0;
+        }
+        self.view.layout_dirty.set(true);
+        let focus = match page {
+            Page::Archive | Page::Settings => None,
+            Page::Live => {
+                self.controller.open_local_panel(&self.view);
+                Some(if self.controller.live_active() {
+                    LIVE_STOP
                 } else {
-                    TRANSCRIBE_FILES
+                    SELECT_PROGRAMS
                 })
             }
+            Page::Transcribe => {
+                self.controller.open_local_panel(&self.view);
+                Some(LOCAL_INPUT_BROWSE)
+            }
+        };
+        unsafe { self.refresh_view(focus) };
+        if page == Page::Archive {
+            unsafe { SetFocus(self.archive) };
+        } else if page == Page::Settings {
+            library_setup::focus_pane(self.view.hwnd);
+        }
+    }
+
+    unsafe fn open_library(&mut self, nav: i32) {
+        unsafe { self.navigate(Page::Archive) };
+        if self.view.page.get() == Page::Archive
+            && let Some(index) = LIBRARY_PAGES.iter().position(|id| *id == nav)
+        {
+            // The pane answers with VIEW_CHANGED, which moves the selection.
+            archive_window::set_view(self.archive, archive_window::VIEWS[index]);
+        }
+    }
+
+    unsafe fn command(&mut self, id: i32, notification: u16) {
+        let focus = match (id, notification) {
+            (NAV_TRANSCRIBE, CLICKED) => {
+                return unsafe { self.navigate(self.transcription_entry()) };
+            }
+            (LOCAL_LIVE_AUDIO, CLICKED) => return unsafe { self.navigate(Page::Live) },
+            (LIVE_FILE_MODE, CLICKED) => return unsafe { self.navigate(Page::Transcribe) },
+            (NAV_RECORDINGS | NAV_SEARCH | NAV_PEOPLE | NAV_TOPICS, CLICKED) => {
+                return unsafe { self.open_library(id) };
+            }
+            (LIBRARY_SETUP, CLICKED) => return unsafe { self.navigate(Page::Settings) },
             (SELECT_PROGRAMS, CLICKED) => {
                 self.programs_open = !self.programs_open;
                 self.view.set_panel(PROGRAM_CONTROLS, self.programs_open);
-                self.view.caption(
-                    id,
-                    if self.programs_open {
-                        "Hide programs"
-                    } else {
-                        "Select programs…"
-                    },
-                );
+                self.view
+                    .set_panel(RECENT_CONTROLS, self.programs_open && self.recent_open);
+                self.view.caption(id, self.source_picker_caption());
                 self.programs_open.then_some(PROCESS_LIST)
             }
             (RECENT_OPTIONS, CLICKED) => {
@@ -522,15 +887,16 @@ impl Window {
                 );
                 None
             }
+
             (RECORDING_SETTINGS, CLICKED) => {
                 self.recording_open = !self.recording_open;
                 self.view.set_panel(RECORDING_CONTROLS, self.recording_open);
                 self.view.caption(
                     id,
                     if self.recording_open {
-                        "Hide recording settings"
+                        "Hide recording options"
                     } else {
-                        "Recording settings"
+                        "Recording options"
                     },
                 );
                 Some(if self.recording_open { PROFILE } else { id })
@@ -542,6 +908,10 @@ impl Window {
                 } else {
                     id
                 })
+            }
+            (JUMP_TO_LIVE, CLICKED) => {
+                self.controller.command(&self.view, id, notification);
+                Some(LIVE_PREVIEW)
             }
             _ => {
                 self.controller.command(&self.view, id, notification);
@@ -556,6 +926,10 @@ impl Window {
             self.set_transcription_panel(true);
             focus = Some(LIVE_ENDPOINT);
         }
+        if self.view.library_dirty.replace(false) && !self.archive.is_null() {
+            archive_window::refresh(self.archive);
+        }
+        self.forward_catch_up();
         self.update_activity_visibility();
         self.announce_activity_changes();
         if self.view.layout_dirty.get() {
@@ -563,7 +937,7 @@ impl Window {
         }
         if let Some(id) = focus {
             let control = self.view.get(id);
-            if unsafe { IsWindowEnabled(control) != 0 && IsWindowVisible(control) != 0 } {
+            if self.view.visible(id) && unsafe { IsWindowEnabled(control) != 0 } {
                 unsafe {
                     SetFocus(control);
                 }
@@ -572,10 +946,27 @@ impl Window {
             let (first, last) = match id {
                 PROFILE => (RECORDING_SETTINGS_SECTION, PROFILE),
                 LOAD_LIVE_CONFIG | LIVE_ENDPOINT => (TRANSCRIPTION_SETTINGS_SECTION, LIVE_ENDPOINT),
+                LOCAL_MODEL => (LOCAL_MODEL, LOCAL_DOWNLOAD),
                 _ => (id, id),
             };
             unsafe { self.reveal_controls(self.view.get(first), self.view.get(last)) };
         }
+    }
+
+    /// The navigation rail shows what catch-up brought in. Without the rail (narrow window,
+    /// high contrast) the library pages show it instead.
+    fn forward_catch_up(&self) {
+        if self.archive.is_null() {
+            return;
+        }
+        let mut client: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(self.view.hwnd, &mut client) };
+        let dpi = unsafe { GetDpiForWindow(self.view.hwnd) }.max(96) as i32;
+        let rail = native_layout::sidebar(client.right * 96 / dpi)
+            && !archive_window::controls::high_contrast();
+        LIBRARY_STATUS.with_borrow(|status| {
+            archive_window::show_catch_up(self.archive, if rail { "" } else { status });
+        });
     }
 
     unsafe fn layout(&mut self) {
@@ -586,25 +977,47 @@ impl Window {
         let width = rect.right.max(1);
         let height = rect.bottom.max(1);
         let dpi = unsafe { GetDpiForWindow(self.view.hwnd) }.max(96);
+        let pane = match self.view.page.get() {
+            Page::Archive => self.archive,
+            Page::Settings => library_setup::pane(self.view.hwnd),
+            _ => null_mut(),
+        };
+        if !pane.is_null() {
+            // Embedded pages scroll their own contents.
+            self.scroll = 0;
+        }
         let content = native_layout::layout(&self.view, width, height, dpi, self.scroll);
         let clamped = self.scroll.clamp(0, (content - height).max(0));
         if clamped != self.scroll {
             self.scroll = clamped;
             native_layout::layout(&self.view, width, height, dpi, self.scroll);
         }
-        self.content = content;
+        self.content = if pane.is_null() { content } else { 0 };
         self.view.layout_dirty.set(false);
+        self.forward_catch_up();
         let info = SCROLLINFO {
             cbSize: size_of::<SCROLLINFO>() as u32,
             fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
             nMin: 0,
-            nMax: content.saturating_sub(1),
-            nPage: height as u32,
+            nMax: (self.content - 1).max(0),
+            nPage: if pane.is_null() { height as u32 } else { 0 },
             nPos: self.scroll,
             nTrackPos: 0,
         };
         unsafe {
             SetScrollInfo(self.view.hwnd, SB_VERT, &info, 1);
+            if !pane.is_null() {
+                let (left, top) = native_layout::page_origin(width, height, dpi);
+                SetWindowPos(
+                    pane,
+                    null_mut(),
+                    left,
+                    top,
+                    (width - left).max(1),
+                    (height - top).max(1),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             // A control can move into another control's former rectangle after
             // preview, status, or settings visibility changes. Clear those pixels.
             RedrawWindow(
@@ -623,6 +1036,19 @@ impl Window {
             self.scroll = clamped;
             unsafe { self.layout() };
         }
+    }
+    fn cursor_over_live_preview(&self, coordinates: LPARAM) -> bool {
+        if !self.view.visible(LIVE_PREVIEW) {
+            return false;
+        }
+        let mut bounds: RECT = unsafe { zeroed() };
+        if unsafe { GetWindowRect(self.view.get(LIVE_PREVIEW), &mut bounds) } == 0 {
+            return false;
+        }
+        let raw = coordinates as u32;
+        let x = (raw as u16 as i16) as i32;
+        let y = ((raw >> 16) as u16 as i16) as i32;
+        x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom
     }
     unsafe fn ensure_focus_visible(&mut self) {
         let mut focus = unsafe { GetFocus() };
@@ -685,6 +1111,8 @@ struct DispatchGate {
     close: bool,
     resize: bool,
     minimized: bool,
+    setup_applied: bool,
+    setup_models: bool,
     dpi: Option<[i32; 4]>,
 }
 
@@ -693,6 +1121,31 @@ thread_local! {
 }
 
 const APPLY_DEFERRED: u32 = WM_APP + 15;
+const LIVE_PREVIEW_INPUT: u32 = WM_APP + 16;
+
+unsafe extern "system" fn live_preview_subclass(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _subclass_id: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    let navigation_key = [VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT, VK_HOME, VK_END]
+        .iter()
+        .any(|key| wparam == *key as usize);
+    let report_scroll = message == WM_MOUSEWHEEL
+        || message == WM_VSCROLL
+        || (message == WM_KEYDOWN && navigation_key);
+    let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+    if report_scroll {
+        let parent = unsafe { GetParent(hwnd) };
+        if !parent.is_null() {
+            unsafe { PostMessageW(parent, LIVE_PREVIEW_INPUT, 0, 0) };
+        }
+    }
+    result
+}
 
 unsafe fn guarded(hwnd: HWND, f: impl FnOnce()) {
     GATE.with(|slot| {
@@ -706,9 +1159,17 @@ unsafe fn guarded(hwnd: HWND, f: impl FnOnce()) {
         gate.active = false;
         let pending = gate;
         gate.close = false;
+        gate.setup_applied = false;
+        gate.setup_models = false;
         slot.set(gate);
         pending
     });
+    if pending.setup_applied {
+        unsafe { PostMessageW(hwnd, library_setup::SETUP_APPLIED, 0, 0) };
+    }
+    if pending.setup_models {
+        unsafe { PostMessageW(hwnd, library_setup::SETUP_MODELS, 0, 0) };
+    }
     if pending.close {
         unsafe {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -721,11 +1182,15 @@ unsafe fn guarded(hwnd: HWND, f: impl FnOnce()) {
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // A nested paint notification must not borrow the active Window.
+    if let Some(result) = unsafe { transcribe_style::message(hwnd, msg, wp, lp) } {
+        return result;
+    }
     if msg == WM_GETMINMAXINFO && lp != 0 {
         let info = unsafe { &mut *(lp as *mut MINMAXINFO) };
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
-        info.ptMinTrackSize.x = info.ptMinTrackSize.x.max(280 * dpi / 96);
-        info.ptMinTrackSize.y = info.ptMinTrackSize.y.max(260 * dpi / 96);
+        info.ptMinTrackSize.x = info.ptMinTrackSize.x.max(320 * dpi / 96);
+        info.ptMinTrackSize.y = info.ptMinTrackSize.y.max(570 * dpi / 96);
         return 0;
     }
     // Synchronous control messages and modal dialogs can re-enter this procedure.
@@ -737,6 +1202,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         match msg {
             WM_CLOSE => gate.close = true,
+            library_setup::SETUP_APPLIED => gate.setup_applied = true,
+            library_setup::SETUP_MODELS => gate.setup_models = true,
             WM_SIZE => {
                 gate.resize = true;
                 gate.minimized = wp as u32 == SIZE_MINIMIZED;
@@ -764,9 +1231,58 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     }
     match msg {
+        library_setup::SETUP_STOP_CATCH_UP => {
+            let mut stopped = false;
+            unsafe {
+                guarded(hwnd, || {
+                    stopped = (*ptr)
+                        .controller
+                        .stop_catch_up_for_settings(&(*ptr).view)
+                        .is_ok();
+                });
+            }
+            LRESULT::from(stopped)
+        }
+        library_setup::SETUP_APPLIED | library_setup::SETUP_MODELS => {
+            unsafe {
+                guarded(hwnd, || {
+                    (*ptr)
+                        .controller
+                        .library_updated(&(*ptr).view, msg == library_setup::SETUP_MODELS);
+                    (*ptr).refresh_view(None);
+                });
+            }
+            0
+        }
+        archive_window::OPEN_LOCAL_TRANSCRIPTION => {
+            unsafe {
+                guarded(hwnd, || {
+                    (*ptr).navigate((*ptr).transcription_entry());
+                })
+            };
+            0
+        }
+        archive_window::VIEW_CHANGED => {
+            unsafe {
+                if (*ptr).view.page.get() == Page::Archive
+                    && let Some(id) = LIBRARY_PAGES.get(wp)
+                {
+                    (*ptr).select_nav(*id);
+                }
+            }
+            0
+        }
         WM_COMMAND => {
             let id = (wp & 0xffff) as i32;
             let notification = ((wp >> 16) & 0xffff) as u16;
+            // A menu/accelerator command or BM_SETCHECK alone is not an approval.
+            if id == LIVE_CONSENT
+                && (lp as HWND != unsafe { (*ptr).view.get(id) }
+                    || !unsafe { (*ptr).view.visible(id) }
+                    || unsafe { IsWindowEnabled(lp as HWND) } == 0)
+            {
+                return 0;
+            }
             unsafe {
                 guarded(hwnd, || {
                     (*ptr).command(id, notification);
@@ -841,31 +1357,49 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_VSCROLL => {
             unsafe {
                 guarded(hwnd, || {
-                    let mut info: SCROLLINFO = zeroed();
-                    info.cbSize = size_of::<SCROLLINFO>() as u32;
-                    info.fMask = SIF_TRACKPOS | SIF_PAGE;
-                    GetScrollInfo(hwnd, SB_VERT, &mut info);
-                    let old = (*ptr).scroll;
-                    let next = match (wp & 0xffff) as i32 {
-                        SB_LINEUP => old - 32,
-                        SB_LINEDOWN => old + 32,
-                        SB_PAGEUP => old - info.nPage as i32,
-                        SB_PAGEDOWN => old + info.nPage as i32,
-                        SB_THUMBPOSITION | SB_THUMBTRACK => info.nTrackPos,
-                        SB_TOP => 0,
-                        SB_BOTTOM => i32::MAX,
-                        _ => old,
-                    };
-                    (*ptr).scroll_to(next);
+                    if lp as HWND == (*ptr).view.get(LIVE_PREVIEW) {
+                        (*ptr).controller.live_preview_scrolled(&(*ptr).view);
+                        (*ptr).refresh_view(None);
+                    } else {
+                        let mut info: SCROLLINFO = zeroed();
+                        info.cbSize = size_of::<SCROLLINFO>() as u32;
+                        info.fMask = SIF_TRACKPOS | SIF_PAGE;
+                        GetScrollInfo(hwnd, SB_VERT, &mut info);
+                        let old = (*ptr).scroll;
+                        let next = match (wp & 0xffff) as i32 {
+                            SB_LINEUP => old - 32,
+                            SB_LINEDOWN => old + 32,
+                            SB_PAGEUP => old - info.nPage as i32,
+                            SB_PAGEDOWN => old + info.nPage as i32,
+                            SB_THUMBPOSITION | SB_THUMBTRACK => info.nTrackPos,
+                            SB_TOP => 0,
+                            SB_BOTTOM => i32::MAX,
+                            _ => old,
+                        };
+                        (*ptr).scroll_to(next);
+                    }
                 });
             }
             0
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wp >> 16) as u16 as i16) as i32;
             unsafe {
                 guarded(hwnd, || {
-                    (*ptr).scroll_to((*ptr).scroll.saturating_sub(delta))
+                    if (*ptr).cursor_over_live_preview(lp) {
+                        SendMessageW((*ptr).view.get(LIVE_PREVIEW), WM_MOUSEWHEEL, wp, lp);
+                    } else {
+                        let delta = ((wp >> 16) as u16 as i16) as i32;
+                        (*ptr).scroll_to((*ptr).scroll.saturating_sub(delta));
+                    }
+                });
+            }
+            0
+        }
+        LIVE_PREVIEW_INPUT => {
+            unsafe {
+                guarded(hwnd, || {
+                    (*ptr).controller.live_preview_scrolled(&(*ptr).view);
+                    (*ptr).refresh_view(None);
                 });
             }
             0
@@ -895,9 +1429,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let mut close_result = Ok(());
                 let mut close_ready = false;
                 guarded(hwnd, || {
+                    if !(*ptr).archive.is_null() && !archive_window::ready_to_close((*ptr).archive)
+                    {
+                        (*ptr).navigate(Page::Archive);
+                        return;
+                    }
                     close_result = (*ptr).controller.shutdown(&(*ptr).view);
                     close_ready = (*ptr).controller.close_ready();
                     if !close_ready || close_result.is_err() {
+                        if (*ptr).view.page.get() == Page::Archive {
+                            (*ptr).navigate((*ptr).transcription_entry());
+                        }
                         (*ptr).refresh_view(None);
                     }
                 });
@@ -922,6 +1464,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             unsafe {
                 GATE.with(|slot| slot.set(DispatchGate::default()));
                 KillTimer(hwnd, 1);
+                library_setup::close_for_owner(hwnd);
                 if (*ptr).tray {
                     tray(hwnd, NIM_DELETE);
                 }
@@ -930,6 +1473,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 if !(*ptr).heading_font.is_null() {
                     DeleteObject((*ptr).heading_font as _);
+                }
+                if !(*ptr).title_font.is_null() {
+                    DeleteObject((*ptr).title_font as _);
                 }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
@@ -1050,11 +1596,14 @@ mod tests {
         let _window = HiddenWindow(hwnd);
         let mut state = Window {
             view: create_view(hwnd, instance).unwrap(),
-            controller: Controller::new(),
+            last_transcribe_page: Page::Live,
+            archive: null_mut(),
+            controller: Controller::for_live_reading_test(),
             scroll: 0,
             content: 0,
             font: null_mut(),
             heading_font: null_mut(),
+            title_font: null_mut(),
             tray: false,
             programs_open: false,
             recent_open: false,
@@ -1064,7 +1613,7 @@ mod tests {
             transcription_controls: None,
         };
         unsafe {
-            for id in [PAUSE, MARK, STOP_BOTH] {
+            for id in [LIVE_STOP, PAUSE, MARK] {
                 EnableWindow(state.view.get(id), 1);
             }
             for id in [
@@ -1182,9 +1731,9 @@ mod tests {
             view.get(LIVE_ENDPOINT)
         );
 
-        let mut app = Controller::new();
+        let mut app = Controller::for_live_reading_test();
         let exe = folder.join("audio-capture.exe");
-        app.load_startup_transcription_config(&view, &exe);
+        app.apply_startup_config(&view, TranscriptionConfig::load_optional_next_to(&exe));
         assert_eq!(view.read_caption(LIVE_ENDPOINT), [0; 32]);
         let path = folder.join(FILENAME);
         let config = TranscriptionConfig {
@@ -1198,20 +1747,17 @@ mod tests {
         };
         config.save(&path).unwrap();
         view.caption(FOLDER, "Keep this recording folder");
-        app.load_startup_transcription_config(&view, &exe);
+        app.apply_startup_config(&view, TranscriptionConfig::load_optional_next_to(&exe));
         let assert_text = |id, expected: &str| {
             let mut text = vec![0; expected.encode_utf16().count() + 2];
             let len = unsafe { GetWindowTextW(view.get(id), text.as_mut_ptr(), text.len() as i32) };
             assert_eq!(String::from_utf16_lossy(&text[..len as usize]), expected);
         };
-        assert_text(
-            LIVE_STATUS,
-            "Open Transcription settings to load a config or enter an endpoint and model.",
-        );
+        assert_text(LIVE_STATUS, TRANSCRIPTION_SETUP_NEEDED);
         app.command(&view, LIVE_MODEL, EN_KILLFOCUS as u16);
         assert_text(
             LIVE_STATUS,
-            "Loaded transcription config from transcription.json",
+            "Server configuration loaded. Review the recognition route and its destination before approving a start.",
         );
         for (id, expected) in [
             (LIVE_ENDPOINT, config.endpoint.as_str()),
@@ -1234,7 +1780,7 @@ mod tests {
         assert!(!checked(LIVE_GATE));
         assert!(!checked(LIVE_SPEAKERS));
         fs::write(&path, b"{\"version\":999}").unwrap();
-        app.load_startup_transcription_config(&view, &exe);
+        app.apply_startup_config(&view, TranscriptionConfig::load_optional_next_to(&exe));
         assert!(view.show_live_settings.get());
         assert_text(LIVE_MODEL, &config.model);
         assert_eq!(fs::read(path).unwrap(), b"{\"version\":999}");
@@ -1250,10 +1796,15 @@ mod tests {
         );
         view.caption(LIVE_ENDPOINT, "");
         app.command(&view, LIVE_ENDPOINT, EN_CHANGE as u16);
+        // A partial server configuration is not the on-device configuration.
         assert_text(
             LIVE_STATUS,
-            "Open Transcription settings to load a config or enter an endpoint and model.",
+            "Check Transcription settings. Endpoint must use HTTP or HTTPS",
         );
+        view.caption(LIVE_MODEL, "");
+        view.caption(LIVE_KEY_ENV, "");
+        app.command(&view, LIVE_ENDPOINT, EN_CHANGE as u16);
+        assert_text(LIVE_STATUS, TRANSCRIPTION_SETUP_NEEDED);
     }
 
     #[test]
@@ -1293,11 +1844,10 @@ mod tests {
                 }
                 view.set_panel(RECORDING_CONTROLS, true);
                 for (id, caption) in [
-                    (START, "Stop recording"),
-                    (PAUSE, "Pause recording"),
+                    (LIVE_TOGGLE, "Start transcription"),
+                    (LIVE_STOP, "Cancel transcription start"),
+                    (PAUSE, "Resume recording"),
                     (MARK, "Add marker"),
-                    (LIVE_TOGGLE, "Stop transcription"),
-                    (STOP_BOTH, "Stop both"),
                 ] {
                     view.caption(id, caption);
                     EnableWindow(view.get(id), 1);
@@ -1378,9 +1928,10 @@ mod tests {
                     .take(view.controls.len())
                     .collect();
                     for (id, caption) in [
-                        (START, "Stop recording"),
-                        (LIVE_TOGGLE, "Stop transcription"),
-                        (STOP_BOTH, "Stop both"),
+                        (LIVE_TOGGLE, "Start transcription"),
+                        (LIVE_STOP, "Cancel transcription start"),
+                        (PAUSE, "Resume recording"),
+                        (MARK, "Add marker"),
                     ] {
                         assert!(tab_order.contains(&view.get(id)));
                         let before = native_rect(&view, id);
@@ -1410,7 +1961,7 @@ struct Control {
     style: u32,
 }
 
-fn create_view(hwnd: HWND, instance: HINSTANCE) -> Result<View, String> {
+pub(crate) fn create_view(hwnd: HWND, instance: HINSTANCE) -> Result<View, String> {
     unsafe {
         let label = |id, label| Control {
             id,
@@ -1418,11 +1969,12 @@ fn create_view(hwnd: HWND, instance: HINSTANCE) -> Result<View, String> {
             label,
             style: 0,
         };
+        // Push buttons are drawn here so that they follow the palette.
         let button = |id, label| Control {
             id,
             class: "BUTTON",
             label,
-            style: WS_TABSTOP | BS_PUSHBUTTON as u32,
+            style: WS_TABSTOP | BS_OWNERDRAW as u32,
         };
         let check = |id, label| Control {
             id,
@@ -1456,17 +2008,27 @@ fn create_view(hwnd: HWND, instance: HINSTANCE) -> Result<View, String> {
         // Native dialog navigation follows child creation order. Keep the visual
         // order in native_layout consistent with this list.
         let items = [
+            button(NAV_TRANSCRIBE, "Transcribe"),
+            button(NAV_RECORDINGS, "Recordings"),
+            button(NAV_SEARCH, "Search"),
+            button(NAV_PEOPLE, "People"),
+            button(NAV_TOPICS, "Topics"),
+            button(LIBRARY_SETUP, "Settings"),
+            label(LOCAL_KICKER, "TRANSCRIBE"),
+            button(LOCAL_LIVE_AUDIO, "Live audio"),
+            button(LIVE_FILE_MODE, "Saved file"),
+            label(LIVE_LOCAL_TITLE, "Live audio"),
+            label(
+                LIVE_LOCAL_HINT,
+                "Choose sources and what to keep. Review where the audio goes, then approve this start.",
+            ),
+            label(LOCAL_TITLE, "Transcribe a saved file"),
+            label(
+                LOCAL_HINT,
+                "Choose an audio or video file. Review the destination, then start English transcription on this computer.",
+            ),
             label(SOURCES_SECTION, "Sources"),
-            button(SELECT_PROGRAMS, "Select programs…"),
-            button(RECENT_OPTIONS, "Manage recent"),
-            label(RECENT_LABEL, "Recent programs"),
-            combo(RECENT_PICKER),
-            button(USE_RECENT, "Use recent"),
-            check(AUTO_SELECT_RECENT, "Auto-select recent"),
-            button(FORGET_RECENT, "Forget recent"),
-            button(CLEAR_RECENT, "Clear recent"),
-            label(MIC_LABEL, "&Microphone"),
-            combo(MIC),
+            button(SELECT_PROGRAMS, "Choose apps…"),
             Control {
                 id: SOURCE_SUMMARY,
                 class: "STATIC",
@@ -1484,58 +2046,90 @@ fn create_view(hwnd: HWND, instance: HINSTANCE) -> Result<View, String> {
                     | WS_HSCROLL
                     | LBS_EXTENDEDSEL as u32
                     | LBS_NOTIFY as u32
+                    | audio_capture::archive_window::controls::LIST_ROWS
                     | LBS_NOINTEGRALHEIGHT as u32,
             },
             button(REFRESH, "Refresh"),
+            button(RECONNECT, "Reconnect"),
             check(FILTER, "Show only programs with active audio"),
             check(SYSTEM, "Capture all system audio"),
-            label(RECORDING_SECTION, "Recording"),
-            button(START, "Start recording"),
-            button(PAUSE, "Pause"),
-            button(MARK, "Add marker"),
-            button(RECORDING_SETTINGS, "Recording settings"),
-            label(RECORDING_STATUS_LABEL, "Recording status"),
-            readout(STATUS, "Ready"),
-            label(LIVE_SECTION, "Live transcription"),
+            label(RECENT_LABEL, "Recent programs"),
+            combo(RECENT_PICKER),
+            button(USE_RECENT, "Use recent"),
+            button(RECENT_OPTIONS, "Manage recent"),
+            check(AUTO_SELECT_RECENT, "Auto-select recent"),
+            button(FORGET_RECENT, "Forget recent"),
+            button(CLEAR_RECENT, "Clear recent"),
+            label(MIC_LABEL, "&Microphone"),
+            combo(MIC),
+            label(KEEP_SECTION, "Keep"),
+            check(LIVE_TEXT, "Write a live transcript"),
+            check(LIVE_AUDIO, "Save the audio"),
+            check(LIVE_PEOPLE, "Remember people"),
+            button(RECORDING_SETTINGS, "Recording options"),
+            button(TRANSCRIPTION_SETTINGS, "Transcript options"),
+            button(LIVE_DETAILS, "More details"),
+            readout(
+                LIVE_SCOPE,
+                "Review the sources and destinations before starting.",
+            ),
+            check(LIVE_CONSENT, "I approve this scope"),
             button(LIVE_TOGGLE, "Start transcription"),
-            button(STOP_BOTH, "Stop both"),
-            button(TRANSCRIPTION_SETTINGS, "Transcription settings"),
+            button(LIVE_STOP, "Stop"),
+            button(PAUSE, "Pause recording"),
+            button(MARK, "Add marker"),
+            label(LIVE_PREVIEW_LABEL, "Transcript preview"),
+            readout(LIVE_PREVIEW, ""),
+            button(JUMP_TO_LIVE, "Jump to live"),
             label(LIVE_STATUS_LABEL, "Transcription status"),
             readout(LIVE_STATUS, TRANSCRIPTION_SETUP_NEEDED),
+            label(RECORDING_STATUS_LABEL, "Recording status"),
+            readout(STATUS, "Ready"),
+            label(LEVELS_LABEL, "Source levels"),
+            readout(LEVELS, "Source levels appear during capture."),
             button(LIVE_OPEN_TEXT, "Open transcript"),
             button(LIVE_OPEN_FOLDER, "Open folder"),
             button(LIVE_CANCEL_PENDING, "Cancel pending requests"),
-            label(LIVE_PREVIEW_LABEL, "Transcript preview"),
-            readout(LIVE_PREVIEW, ""),
-            label(BATCH_SECTION, "Completed files"),
-            button(TRANSCRIBE_FILES, "Transcribe files…"),
-            button(BATCH_MANAGE, "Current job"),
-            label(LOCAL_INPUT_LABEL, "MP4 &file"),
+            label(LOCAL_FILE_SECTION, "Audio source"),
+            button(LOCAL_INPUT_BROWSE, "Choose file…"),
+            label(
+                LOCAL_FORMATS,
+                "WAV, MP3, FLAC, Ogg Opus, M4A or MP4. By default, the transcript is saved beside your file.",
+            ),
+            label(LOCAL_INPUT_LABEL, "Selected file"),
             edit(LOCAL_INPUT),
-            button(LOCAL_INPUT_BROWSE, "Browse…"),
-            label(LOCAL_OUTPUT_LABEL, "Save transcripts in"),
+            label(LOCAL_OUTPUT_SUMMARY, "Save beside the recording"),
+            button(LOCAL_OUTPUT_EDIT, "Change save folder…"),
+            label(LOCAL_OUTPUT_LABEL, "Save transcript in"),
             edit(LOCAL_OUTPUT),
-            button(LOCAL_OUTPUT_BROWSE, "Browse…"),
-            button(LOCAL_PREVIEW, "Preview local job"),
-            button(LOCAL_APPROVE, "Start local transcript"),
-            button(LOCAL_CANCEL, "Cancel job"),
-            label(LOCAL_STATUS_LABEL, "Local job status"),
-            readout(LOCAL_STATUS, "Choose an MP4 file and an output folder."),
-            label(LOCAL_REVIEW_LABEL, "Timed transcript"),
+            button(LOCAL_OUTPUT_BROWSE, "Change folder…"),
+            label(LOCAL_MODEL_LABEL, "English speech recognition"),
+            readout(LOCAL_MODEL, "Checking the English speech model…"),
+            button(LOCAL_DOWNLOAD, "Download English model"),
+            button(LOCAL_IMPORT, "Use model ZIP…"),
+            button(LOCAL_MODEL_BROWSE, "Use model folder…"),
+            label(LOCAL_STATUS_LABEL, "Status"),
+            readout(LOCAL_STATUS, ""),
+            button(LOCAL_PREVIEW, "Check file"),
+            button(LOCAL_APPROVE, "Transcribe"),
+            button(LOCAL_CANCEL, "Cancel transcription"),
+            label(LOCAL_REVIEW_LABEL, "Transcript"),
             readout(LOCAL_REVIEW, ""),
             button(LOCAL_PREVIOUS, "Previous page"),
             button(LOCAL_NEXT, "Next page"),
-            label(LOCAL_MODEL_LABEL, "Model pack folder"),
-            edit(LOCAL_MODEL),
-            button(LOCAL_MODEL_BROWSE, "Browse…"),
-            button(LOCAL_IMPORT, "Import base.en pack"),
-            button(ENDPOINT_FILES, "Use an endpoint…"),
-            button(ENDPOINT_QUEUE, "Endpoint queue…"),
+            button(LOCAL_MORE, "More options"),
+            button(LOCAL_RECHECK, "Check model again"),
+            label(
+                LOCAL_SERVER_NOTE,
+                "Optional server transcription. This separate workflow can upload files to your configured server.",
+            ),
+            button(ENDPOINT_FILES, "Choose files for server…"),
+            button(ENDPOINT_QUEUE, "Server queue…"),
             label(ENDPOINT_REPLY_LABEL, "Endpoint reply"),
             edit(ENDPOINT_REPLY),
             button(ENDPOINT_SEND, "Send reply"),
             button(ENDPOINT_CLOSE, "Close session"),
-            label(RECORDING_SETTINGS_SECTION, "Recording settings"),
+            label(RECORDING_SETTINGS_SECTION, "Recording options"),
             label(PROFILE_LABEL, "&Recording profile"),
             combo(PROFILE),
             label(PROFILE_HELP, ""),
@@ -1570,7 +2164,11 @@ fn create_view(hwnd: HWND, instance: HINSTANCE) -> Result<View, String> {
             label(FOLDER_LABEL, "Output folder"),
             edit(FOLDER),
             button(BROWSE, "Browse…"),
-            label(TRANSCRIPTION_SETTINGS_SECTION, "Transcription settings"),
+            label(TRANSCRIPTION_SETTINGS_SECTION, "Transcript options"),
+            label(LIVE_OUTPUT_DIR_LABEL, "Transcript output folder"),
+            edit(LIVE_OUTPUT_DIR),
+            button(LIVE_BROWSE, "Browse…"),
+            check(LIVE_SERVER, "Use configured server"),
             button(LOAD_LIVE_CONFIG, "Load config…"),
             button(SAVE_LIVE_CONFIG, "Save config…"),
             label(LIVE_ENDPOINT_LABEL, "Endpoint"),
@@ -1579,9 +2177,6 @@ fn create_view(hwnd: HWND, instance: HINSTANCE) -> Result<View, String> {
             edit(LIVE_MODEL),
             label(LIVE_KEY_ENV_LABEL, "API key environment variable"),
             edit(LIVE_KEY_ENV),
-            label(LIVE_OUTPUT_DIR_LABEL, "Transcript output folder"),
-            edit(LIVE_OUTPUT_DIR),
-            button(LIVE_BROWSE, "Browse…"),
             check(
                 LIVE_GATE,
                 if QUALIFIED_LIVE_GATE {
@@ -1601,24 +2196,28 @@ fn create_view(hwnd: HWND, instance: HINSTANCE) -> Result<View, String> {
             ),
             label(LIVE_SPEAKER_CONFIG_LABEL, "Speaker adapter config"),
             edit(LIVE_SPEAKER_CONFIG),
-            label(LEVELS_LABEL, "Source levels"),
-            readout(LEVELS, "Source levels appear during capture."),
-            button(STOP, "Stop recording"),
         ];
         let mut view = View {
             hwnd,
             controls: HashMap::with_capacity(items.len()),
+            page: Cell::new(Page::Live),
+            hidden: RefCell::default(),
             layout_dirty: Cell::new(true),
+            scope_height: Cell::new(None),
             show_live_settings: Cell::new(false),
+            library_dirty: Cell::new(false),
         };
         for item in items {
             let disabled_until_active = [
                 PAUSE,
+                LIVE_TOGGLE,
+                LIVE_STOP,
+                LIVE_CONSENT,
                 MARK,
-                STOP_BOTH,
                 LIVE_CANCEL_PENDING,
                 LIVE_OPEN_TEXT,
                 LIVE_OPEN_FOLDER,
+                JUMP_TO_LIVE,
             ]
             .contains(&item.id);
             let h = CreateWindowExW(
@@ -1649,37 +2248,59 @@ fn create_view(hwnd: HWND, instance: HINSTANCE) -> Result<View, String> {
                     std::io::Error::last_os_error()
                 ));
             }
+            if item.style & (ES_MULTILINE | ES_READONLY) as u32
+                == (ES_MULTILINE | ES_READONLY) as u32
+                && !audio_capture::native_text::release_tab(h)
+            {
+                return Err("Cannot enable keyboard navigation past read-only text.".into());
+            }
+            if item.class == "BUTTON"
+                && item.style & 0xf == BS_AUTOCHECKBOX as u32
+                && !archive_window::controls::dark_checkbox(h)
+            {
+                return Err("Cannot style a check box.".into());
+            }
             view.controls.insert(item.id, h);
         }
+        if SetWindowSubclass(
+            view.get(LIVE_PREVIEW),
+            Some(live_preview_subclass),
+            JUMP_TO_LIVE as usize,
+            0,
+        ) == 0
+        {
+            return Err("Cannot observe live preview navigation.".into());
+        }
         for panel in [
-            LOCAL_PANEL,
             PROGRAM_CONTROLS,
             RECENT_CONTROLS,
             RECORDING_CONTROLS,
             TRANSCRIPTION_CONTROLS,
+            // The controller shows these when a model is missing or audio is kept.
+            MODEL_STATUS,
+            RECORDING_READOUT,
         ] {
             view.set_panel(panel, false);
         }
-        view.set_visible(STOP, false);
+        for &id in LOCAL_PANEL {
+            view.apply_visibility(id);
+        }
         view.set_visible(LIVE_PREVIEW, false);
         view.set_visible(LIVE_PREVIEW_LABEL, false);
+        view.set_visible(JUMP_TO_LIVE, false);
+        SendMessageW(view.get(LIVE_TEXT), BM_SETCHECK, 1, 0);
+        SendMessageW(view.get(LIVE_OUTPUT_DIR), EM_LIMITTEXT, MAX_PATH_UNITS, 0);
         for (id, limit, hint) in [
             (LIVE_ENDPOINT, MAX_ENDPOINT_UNITS, "https://example.com/v1"),
-            (LOCAL_INPUT, MAX_PATH_UNITS, "Choose a local MP4"),
-            (LOCAL_OUTPUT, MAX_PATH_UNITS, "Choose an existing folder"),
             (
-                LOCAL_MODEL,
+                LOCAL_INPUT,
                 MAX_PATH_UNITS,
-                "Extract the base.en model pack and select its folder",
+                "Choose a finished recording or video",
             ),
+            (LOCAL_OUTPUT, MAX_PATH_UNITS, "Beside the selected file"),
             (ENDPOINT_REPLY, MAX_PATH_UNITS, "Answer the question above"),
             (LIVE_MODEL, MAX_FIELD_UNITS, "Model from your endpoint"),
             (LIVE_KEY_ENV, MAX_FIELD_UNITS, "Optional"),
-            (
-                LIVE_OUTPUT_DIR,
-                MAX_PATH_UNITS,
-                "Use recording output folder",
-            ),
             (
                 LIVE_SPEAKER_CONFIG,
                 MAX_PATH_UNITS,
@@ -1699,8 +2320,97 @@ fn create_view(hwnd: HWND, instance: HINSTANCE) -> Result<View, String> {
 }
 
 pub fn run() -> Result<(), String> {
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+
+    // The Shell can finish reading media thumbnails after its file picker closes.
+    // Keep the UI thread's COM apartment alive until the message loop exits.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
+        .ok()
+        .map_err(|e| format!("Cannot initialize Windows file dialogs: {e}"))?;
+    let result = run_window(|_| ());
+    // Stop was signalled without waiting in WM_DESTROY. Off the message pump,
+    // finish assigning any child whose process creation raced shutdown.
+    library_setup::finish_shutdown();
+    unsafe { CoUninitialize() };
+    result
+}
+
+enum LibraryStartError {
+    Occupied,
+    SelectionChanged,
+    Repair(String),
+}
+
+impl From<String> for LibraryStartError {
+    fn from(error: String) -> Self {
+        Self::Repair(error)
+    }
+}
+
+fn startup_library() -> Result<(std::fs::File, Controller, bool), LibraryStartError> {
+    use audio_capture::{archive, library};
+    let selection = library::prepare_archive()?;
+    let path = selection.path().to_owned();
+    // Check for an upgrade before lock/open can create a new archive. The
+    // isolated preview launcher explicitly wants its selected Archive workspace.
+    let new_profile = std::env::var_os("AUDIO_CAPTURE_ARCHIVE").is_none()
+        && !path
+            .try_exists()
+            .map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?
+        && matches!(audio_capture::prefs::settings_source(), Ok(None));
+    let lock = archive::lock_recorder(&path).map_err(|error| match error {
+        // The exclusive recorder lock maps Windows sharing violation to Invalid.
+        archive::ArchiveError::Invalid(_) => LibraryStartError::Occupied,
+        error => LibraryStartError::Repair(error.to_string()),
+    })?;
+    let store = selection
+        .open()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    store
+        .recover_open_windows()
+        .map_err(|e| format!("Cannot recover {}: {e}", path.display()))?;
+    let controller = Controller::new(store)
+        .map_err(|e| format!("Cannot identify the active library {}: {e}", path.display()))?;
+    if selection.bind_opened()? != path {
+        return Err(LibraryStartError::SelectionChanged);
+    }
+    Ok((lock, controller, new_profile))
+}
+
+fn run_window(on_ready: impl FnOnce(HWND)) -> Result<(), String> {
+    library_setup::begin_lifetime();
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let (_archive_owner, controller, new_profile) = loop {
+        match startup_library() {
+            Ok(ready) => break ready,
+            Err(LibraryStartError::Occupied) => {
+                return Err("Another Audio Capture session is using this library. Return to that session or close it and try again.".into());
+            }
+            Err(LibraryStartError::SelectionChanged) => {
+                return Err("The library selection changed while opening. Restart to use the new selection.".into());
+            }
+            Err(LibraryStartError::Repair(error)) => {
+                let prompt = format!(
+                    "Audio Capture could not open its library.\n\n{error}\n\nOpen Settings to choose a library and try again? No other library will be used."
+                );
+                if unsafe {
+                    MessageBoxW(
+                        null_mut(),
+                        wide(&prompt).as_ptr(),
+                        wide("Library unavailable").as_ptr(),
+                        MB_YESNO | MB_ICONERROR | MB_DEFBUTTON2,
+                    )
+                } != IDYES
+                {
+                    return Ok(());
+                }
+                library_setup::show(null_mut())?;
+            }
+        }
+    };
     unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
         let class = wide("AudioCaptureRustWindow");
         let wc = WNDCLASSW {
@@ -1718,6 +2428,7 @@ pub fn run() -> Result<(), String> {
                 std::io::Error::last_os_error()
             ));
         }
+        let (width, height) = archive_window::initial_size();
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -1725,8 +2436,8 @@ pub fn run() -> Result<(), String> {
             WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1040,
-            808,
+            width,
+            height,
             null_mut(),
             null_mut(),
             instance,
@@ -1747,11 +2458,14 @@ pub fn run() -> Result<(), String> {
         };
         let mut state = Box::new(Window {
             view,
-            controller: Controller::new(),
+            last_transcribe_page: Page::Live,
+            archive: null_mut(),
+            controller,
             scroll: 0,
             content: 0,
             font: null_mut(),
             heading_font: null_mut(),
+            title_font: null_mut(),
             tray: false,
             programs_open: false,
             recent_open: false,
@@ -1762,18 +2476,44 @@ pub fn run() -> Result<(), String> {
         });
         state.update_font();
         state.controller.initialize(&state.view);
+        let setup_needed = state.controller.set_library_preferences(&state.view);
+        let first_run = new_profile && setup_needed;
         let ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
         guarded(hwnd, || {
             (*ptr).tray = tray(hwnd, NIM_ADD);
-            (*ptr).refresh_view(None);
+            if first_run {
+                (*ptr).navigate(Page::Live);
+                (*ptr).refresh_view(Some(LIBRARY_SETUP));
+            } else {
+                (*ptr).open_library(NAV_RECORDINGS);
+            }
         });
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
+
+        on_ready(hwnd);
         let mut msg: MSG = zeroed();
         let mut previous_focus = null_mut();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if IsDialogMessageW(hwnd, &msg) == 0 {
+            if library_setup::route_message(&msg) {
+                continue;
+            }
+            // F1–F5 follow the navigation order wherever the focus is in this window.
+            if msg.message == WM_KEYDOWN
+                && (0x70..=0x74).contains(&msg.wParam)
+                && (msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd) != 0)
+            {
+                SendMessageW(hwnd, WM_COMMAND, NAV[msg.wParam - 0x70] as usize, 0);
+                continue;
+            }
+            // IsDialogMessage handles Tab and Space. Enter clicks the focused button.
+            let clicked =
+                GetParent(msg.hwnd) == hwnd && archive_window::controls::enter_clicks(&msg);
+            if !clicked
+                && !audio_capture::archive_window::route_message(&msg)
+                && IsDialogMessageW(hwnd, &msg) == 0
+            {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

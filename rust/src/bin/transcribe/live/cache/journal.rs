@@ -1,6 +1,8 @@
+mod compact;
 use super::alignment::Assignment;
 use super::storage::{open_owned, write_json};
-use super::{CHECKPOINT, JOURNAL, LiveCache, PARTIAL, Result};
+use super::{CHECKPOINT, JOURNAL, LiveCache, Result};
+use compact::TextCursor;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -126,6 +128,11 @@ pub(super) struct Checkpoint {
     pub(super) speech: u64,
     pub(super) gaps: u64,
     pub(super) sealed: bool,
+    // Missing cursors identify a legacy interval. Finish it in its original format.
+    #[serde(default)]
+    view: Option<TextCursor>,
+    #[serde(default)]
+    previous_view: Option<TextCursor>,
 }
 
 fn stamp(frame: u64) -> String {
@@ -295,6 +302,20 @@ impl Event {
 }
 
 impl Checkpoint {
+    pub(super) fn new_interval() -> Self {
+        Self {
+            view: Some(TextCursor::default()),
+            ..Self::default()
+        }
+    }
+
+    fn render_next(&mut self, event: &Event) -> String {
+        self.previous_view = self.view.clone();
+        self.view
+            .as_mut()
+            .map_or_else(|| event.render(), |view| view.render(event))
+    }
+
     pub(super) fn published() -> Self {
         Self {
             sealed: true,
@@ -460,14 +481,18 @@ impl LiveCache {
         let mut journal = open_owned(&self.owner.path.join(JOURNAL), true)?;
         at_end(&mut journal, self.state.journal)?;
         write_durable(&mut journal, &bytes)?;
-        let text = entry.event.render();
-        let mut partial = open_owned(&self.partial_path(), true)?;
+        let text = self.state.render_next(&entry.event);
+        let mut partial = open_owned(&self.recovery_text_path(), true)?;
         at_end(&mut partial, self.state.text)?;
         write_durable(&mut partial, text.as_bytes())?;
         self.state
             .advance(&entry.event, bytes.len() as u64, text.len() as u64)?;
         write_json(&self.owner.path, CHECKPOINT, &self.state)?;
         self.poisoned = false;
+        // The public draft is a view of the private checkpoint, never a recovery input.
+        if let Some(draft) = &mut self.draft {
+            draft.sync(&self.owner.path, &self.meta, &mut partial, self.state.text);
+        }
         if matches!(
             entry.event,
             Event::Speech { .. } | Event::SpeakerRevision { .. }
@@ -489,7 +514,7 @@ impl LiveCache {
 
     pub(super) fn replay_tail(&mut self) -> Result<()> {
         let mut journal = open_owned(&self.owner.path.join(JOURNAL), true)?;
-        let mut partial = open_owned(&self.owner.path.join(PARTIAL), true)?;
+        let mut partial = open_owned(&self.recovery_text_path(), true)?;
         let length = journal.metadata().map_err(|e| e.to_string())?.len();
         let text_length = partial.metadata().map_err(|e| e.to_string())?.len();
         if self.state.journal > length
@@ -512,8 +537,12 @@ impl LiveCache {
             let mut data = vec![0; (self.state.journal - self.state.previous_journal) as usize];
             journal.read_exact(&mut data).map_err(|e| e.to_string())?;
             let last: Entry = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-            let text = last.event.render();
+            let mut cursor = self.state.previous_view.clone();
+            let text = cursor
+                .as_mut()
+                .map_or_else(|| last.event.render(), |v| v.render(&last.event));
             if data.last() != Some(&b'\n')
+                || cursor != self.state.view
                 || last.sequence != self.state.sequence
                 || text.len() as u64 != self.state.text - self.state.previous_text
             {
@@ -552,7 +581,7 @@ impl LiveCache {
             {
                 return Err("Unexpected live recovery sequence".into());
             }
-            let text = entry.event.render();
+            let text = self.state.render_next(&entry.event);
             at_end(&mut partial, self.state.text)?;
             write_durable(&mut partial, text.as_bytes())?;
             self.state

@@ -148,6 +148,7 @@ fn config(folder: PathBuf, pid: u32) -> Config {
         separate: true,
         mixed: false,
         skip_silence: false,
+        segment_seconds: 300,
         monitor: None,
         monitor_only: false,
     }

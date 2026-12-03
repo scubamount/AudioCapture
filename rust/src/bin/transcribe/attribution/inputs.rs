@@ -987,19 +987,19 @@ mod tests {
 
     #[test]
     fn receipt_directory_can_mix_known_long_and_short_components() {
-        let long = r"c:\users\runneradmin\appdata\local\temp\recognition-test-output";
-        let short = r"c:\users\runner~1\appdata\local\temp\recogn~1";
+        let long = r"c:\fixtures\runner-workspace\local\temp\recognition-test-output";
+        let short = r"c:\fixtures\runner~1\local\temp\recogn~1";
         let mixed = directory_spelling(Path::new(
-            r"\\?\C:\Users\RUNNER~1\AppData\Local\Temp\recognition-test-output",
+            r"\\?\C:\Fixtures\RUNNER~1\Local\Temp\recognition-test-output",
         ))
         .unwrap();
         assert!(matches_directory_names(&mixed, long, short));
         assert!(matches_directory_names(short, long, short));
         for outside in [
-            r"c:\users\runner~2\appdata\local\temp\recognition-test-output",
-            r"c:\users\runner~1\appdata\local\temp\recogn~1\child",
-            r"c:\users\runner~1\appdata\local\temp",
-            r"d:\users\runner~1\appdata\local\temp\recogn~1",
+            r"c:\fixtures\runner~2\local\temp\recognition-test-output",
+            r"c:\fixtures\runner~1\local\temp\recogn~1\child",
+            r"c:\fixtures\runner~1\local\temp",
+            r"d:\fixtures\runner~1\local\temp\recogn~1",
         ] {
             assert!(!matches_directory_names(outside, long, short));
         }

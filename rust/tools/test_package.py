@@ -28,6 +28,8 @@ class PackagingTests(unittest.TestCase):
         (self.root / "Cargo.toml").write_text("package", encoding="utf-8")
         (self.root / "Cargo.lock").write_text("locked", encoding="utf-8")
         (self.root / "README.md").write_text("readme", encoding="utf-8")
+        self.launcher = self.root / "Start Archive Preview.cmd"
+        self.launcher.write_text("@rem test fixture", encoding="ascii")
         self.adapter = self.root / "tools/diarize_local.py"
         self.adapter.parent.mkdir()
         self.adapter.write_text("# Optional local adapter", encoding="utf-8")
@@ -42,6 +44,24 @@ class PackagingTests(unittest.TestCase):
         self.built = []
         self.change_during_build = None
         self.additional_packages = []
+        vendor = self.root / packager.ALKOVE
+        vendor.mkdir(parents=True)
+        (vendor / "Cargo.toml").write_text("[workspace]", encoding="utf-8")
+        (vendor / "UPSTREAM.json").write_text("{}", encoding="utf-8")
+        for crate, notices in packager.ALKOVE_CRATES.items():
+            directory = vendor / "crates" / crate
+            (directory / "src").mkdir(parents=True)
+            manifest = directory / "Cargo.toml"
+            manifest.write_text("[package]", encoding="utf-8")
+            (directory / "src" / "lib.rs").write_text("mod model;", encoding="utf-8")
+            for name in notices:
+                (directory / name).write_text(f"{crate} {name}", encoding="utf-8")
+            self.additional_packages.append({
+                "id": crate, "name": f"alkove-{crate}", "version": "0.6.0",
+                "manifest_path": str(manifest), "license": "Apache-2.0",
+            })
+        (vendor / "crates/core/models.json").write_text("{}", encoding="utf-8")
+        (vendor / "crates/core/build.rs").write_text("fn main() {}", encoding="utf-8")
         self.patches = [
             patch.object(packager, "ROOT", self.root),
             patch.object(packager, "cargo", self.cargo),
@@ -92,8 +112,9 @@ class PackagingTests(unittest.TestCase):
         with patch.object(sys, "argv", ["package.py", "--output", str(output or self.output)]):
             packager.main()
 
-    def test_rebuilds_both_executables_and_archive_is_deterministic(self):
+    def test_rebuilds_required_executables_and_archive_is_deterministic(self):
         (self.root / "audio-capture.exe").write_text("stale", encoding="utf-8")
+        (self.root / "archive.exe").write_text("stale", encoding="utf-8")
         (self.root / "transcribe.exe").write_text("stale", encoding="utf-8")
         (self.root / "src/main.rs").write_text("updated", encoding="utf-8")
         for excluded in ("model.onnx", "python.exe", "private.opus", "test_package.py"):
@@ -103,6 +124,7 @@ class PackagingTests(unittest.TestCase):
         self.run_main()
         with zipfile.ZipFile(self.output) as archive:
             self.assertEqual(archive.read("audio-capture.exe"), b"updated")
+            self.assertEqual(archive.read("archive.exe"), b"updated")
             self.assertEqual(archive.read("transcribe.exe"), b"updated")
             self.assertEqual(archive.read("tools/diarize_local.py"), self.adapter.read_bytes())
             self.assertEqual(archive.read(EXAMPLE_PATH), self.example_data)
@@ -111,8 +133,10 @@ class PackagingTests(unittest.TestCase):
             self.assertFalse(example["speech_gating"])
             self.assertFalse(example["speaker_labels"])
             self.assertEqual(set(archive.namelist()), {
-                "audio-capture.exe", "transcribe.exe", "README.md", "tools/diarize_local.py",
+                "audio-capture.exe", "archive.exe", "transcribe.exe", "README.md", "Start Archive Preview.cmd",
+                "tools/diarize_local.py",
                 "licenses/DEPENDENCIES.md", "licenses/dep-1.0.0/LICENSE", EXAMPLE_PATH,
+                *packager.ALKOVE_NOTICES,
             })
         second = Path(self.temp.name) / "second.zip"
         self.run_main(second)
@@ -124,11 +148,18 @@ class PackagingTests(unittest.TestCase):
         with zipfile.ZipFile(self.output) as archive:
             verify_payload(archive, self.root)
             entries = {name: archive.read(name) for name in archive.namelist()}
+        focus_notice = "licenses/alkove-core-0.6.0/NOTICE-alkove-focus-1.txt"
+        inventory = "licenses/DEPENDENCIES.md"
+        without_focus = {name: data for name, data in entries.items() if name != focus_notice}
+        without_focus[inventory] = entries[inventory].replace(f"  - {focus_notice}\n".encode(), b"")
         mistakes = (
             {name: data for name, data in entries.items() if name != EXAMPLE_PATH},
             {**entries, "transcription.json": b"private"},
             {**entries, "licenses/dep-1.0.0/private.opus": b"private"},
             {**entries, EXAMPLE_PATH: b"{}"},
+            without_focus,  # Removing both the notice and its inventory row must still fail.
+            {**entries, focus_notice: b"truncated notice"},
+            {**entries, "models/alkove-1/v1/alkove-timbre-1.alk": b"weights"},
         )
         for index, contents in enumerate(mistakes):
             path = self.root / f"unexpected-{index}.zip"
@@ -138,6 +169,22 @@ class PackagingTests(unittest.TestCase):
             with zipfile.ZipFile(path) as archive:
                 with self.assertRaises(RuntimeError):
                     verify_payload(archive, self.root)
+
+    def test_verify_payload_checks_the_archived_executable_bytes(self):
+        self.run_main()
+        with zipfile.ZipFile(self.output) as archive:
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        for prefix in (b"MZ", b"MZ!"):
+            with self.subTest(offset=len(prefix)):
+                path = "/".join(("X:", "uSeRs", "fixture", "codec.c"))
+                entries["archive.exe"] = prefix + path.encode("utf-16le")
+                saved = self.root / f"readback-{len(prefix)}.zip"
+                with zipfile.ZipFile(saved, "x") as archive:
+                    for name, data in entries.items():
+                        archive.writestr(name, data)
+                with zipfile.ZipFile(saved) as archive:
+                    with self.assertRaisesRegex(RuntimeError, "archive.exe.*profile path"):
+                        verify_payload(archive, self.root)
 
     def test_fallback_notice_requires_the_verified_sibling_text(self):
         bare = self.root / "bare-crate"
@@ -163,11 +210,29 @@ class PackagingTests(unittest.TestCase):
                 self.run_main(second)
             self.assertFalse(second.exists())
 
+    def test_rejects_profile_paths_in_packaged_executables(self):
+        for name in packager.BINARIES:
+            for encoding in ("ascii", "utf-16le"):
+                with self.subTest(binary=name, encoding=encoding):
+                    root = "X:" + "\\" + "Users" + "\\" + "fixture" + "\\"
+                    path = root + "library.c"
+                    output = self.output.with_name(f"{name}-{encoding}.zip")
+                    inputs = {bin_name: self.root / f"{bin_name}-{encoding}.exe" for bin_name in packager.BINARIES}
+                    for bin_name, exe in inputs.items():
+                        exe.write_bytes(b"MZ!" + (path.encode(encoding) if bin_name == name else b"neutral"))
+                    with patch.object(packager, "build_binaries", return_value=inputs):
+                        with self.assertRaisesRegex(RuntimeError, "profile path"):
+                            self.run_main(output)
+                    self.assertFalse(output.exists())
+
     def test_rejects_source_change_during_build(self):
-        self.change_during_build = self.root / "src/main.rs"
-        with self.assertRaisesRegex(RuntimeError, "changed while packaging"):
-            self.run_main()
-        self.assertFalse(self.output.exists())
+        for name in ("src/main.rs", "vendor/alkove/crates/engine/src/lib.rs",
+                     "vendor/alkove/crates/core/models.json", "vendor/alkove/crates/core/build.rs"):
+            with self.subTest(name=name):
+                self.change_during_build = self.root / name
+                with self.assertRaisesRegex(RuntimeError, "changed while packaging"):
+                    self.run_main()
+                self.assertFalse(self.output.exists())
 
     def test_rejects_adapter_change_during_build(self):
         self.change_during_build = self.adapter

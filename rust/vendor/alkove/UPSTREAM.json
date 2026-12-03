@@ -1,0 +1,80 @@
+{
+  "upstream": "https://github.com/alkove-ai/alkove",
+  "tag": "v0.6.0",
+  "commit": "c9cd06d908eeb32dabfbdde6811817b5a5c3ef34",
+  "unmodified_upstream_files_git_blob_sha1": {
+    "LICENSE": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+    "NOTICE": "04595bd6ae55e685ce7bc08bfbb5e3c57f9956f5",
+    "crates/core/Cargo.toml": "8c4c226daa00dac633b4edfc80cf69c91306d584",
+    "crates/core/build.rs": "d63d389e420c454d673fe957957c0dd176926807",
+    "crates/core/models.json": "aa7fe8ae55eeffd6f6811d7ae41e0f62172adbda",
+    "crates/core/src/band.rs": "1a7301f79a421150b78ee34317e8843ec83c0011",
+    "crates/core/src/chain.rs": "c37b45d09db73aa4b7380e8bb9347ed3516bd5d8",
+    "crates/core/src/cue.rs": "da67192508f8443233795115c73c695a85f70daf",
+    "crates/core/src/farpass.rs": "359a5cfdd3bbd9eadda46dda3a44b94828a68507",
+    "crates/core/src/focus.rs": "7913f3f1dd9bded14313a053f76ad7dc680a327f",
+    "crates/core/src/fp.rs": "00c32d9842ad40d2fff7100a7cf618fcf7fdbaab",
+    "crates/core/src/js.rs": "0d370fe36fb9e017a79c5106fb9a786fe5236a6a",
+    "crates/core/src/learner.rs": "ea4730995a88097432be2d6b652e1f5bc4f1e9b5",
+    "crates/core/src/level.rs": "b856308390041cd87034eff792543858660329f4",
+    "crates/core/src/lex.rs": "dcd6f83da162728697452eccace1e19a340cb3c9",
+    "crates/core/src/lib.rs": "e87254604231d4d2fb425b4de61b197bed9e837a",
+    "crates/core/src/live.rs": "d10bfcbe96d00db6604e16508be5a17b8d0ed4c8",
+    "crates/core/src/load.rs": "4db658c8a8708e2d38581379eddcaa3c5e20ded0",
+    "crates/core/src/math.rs": "50283b9ab8dbad29d29fcb56069b14c7df686cba",
+    "crates/core/src/mine.rs": "a6b638686aa1d5febe0ce701ff1cb968dbc1bb97",
+    "crates/core/src/near.rs": "9b46d968832d4a2f6cb5a4086f0a97a8e9f7e119",
+    "crates/core/src/pipeline.rs": "204bdaa42079f4fc339989c75c65d4eadd1f97a8",
+    "crates/core/src/process.rs": "1b3ada9af291978e22b0cc639c7eba72bfc74a43",
+    "crates/core/src/resample.rs": "5213bb510607ec52f88ef4f5678cda5a36562072",
+    "crates/core/src/spot/commands.rs": "a3accf5066d07d83d5cb639ba9a18368f106b5d6",
+    "crates/core/src/spot/enroll.rs": "b5f9d0af8086c615fd8bf30dabe1f3f294404d28",
+    "crates/core/src/spot/mod.rs": "9b1b26473c28457e04d9086d7dd58cfd7bce9e10",
+    "crates/core/src/spot/phones.rs": "20429a150c6a169bb12cb0a8d4cd945b34ddf2f5",
+    "crates/core/src/spot/search.rs": "84a64017edaca73add78e4f1019ebf6b2bd1380d",
+    "crates/core/src/spot/tables.rs": "4e6aff02b79cfdf3d66c6ff245879f91d7627912",
+    "crates/core/src/text/mod.rs": "7d478ed593e75c537cab4f27183ecce54cd13973",
+    "crates/core/src/text/spoken.rs": "bf49b87460b691ab0fbea3a3ba562cafe348d1ef",
+    "crates/core/src/text/tables.rs": "3d593b441b974b283ef636c5a261e4ea4725f49c",
+    "crates/core/src/timbre.rs": "2631fa7122dc40ff197dd0189b413da4ad936711",
+    "crates/core/src/turn.rs": "bc51f4f11b11e9f179e658ba48ca787acbac2034",
+    "crates/core/src/value.rs": "51b87ccba080c39eec38a0716489d43268cb1dd9",
+    "crates/engine/Cargo.toml": "c41474be8fa19189aea0fe06243512258bde8690",
+    "crates/engine/FORMAT.md": "40748e4873fbce86eb162efa61be8eaccde3c8ec",
+    "crates/engine/src/format.rs": "9dc886559840c3ad2285b269a7ce801fa31d7306",
+    "crates/engine/src/gemm.rs": "604fcee02a39c1df82b97419d9b6ec10e4936a82",
+    "crates/engine/src/kernels.rs": "5a4fd1614029c0f4ee6abd8a3d669310b167a89d",
+    "crates/engine/src/lib.rs": "ec60ebe140d861017af3b6bbf8ca02d8226f6ef5",
+    "crates/engine/src/math.rs": "d342256bcc52c16db2cbf6eca8d9e39faba02143",
+    "crates/engine/src/ops.rs": "e00f35b8c14ca1f8fa36bdeed9fc66f962bccbab",
+    "crates/engine/src/pool.rs": "c2316132b833fa693d32f56c2f9c3128cfa3537b",
+    "crates/engine/src/simd.rs": "7ff47411b1904690827c1e28e363e66342c8a70f"
+  },
+  "repackaging": "Runtime crates only. Root manifest declares the two native members. Original Rust code and each crate manifest are unmodified. License/NOTICE copies enable runtime notice collection. Models are downloaded separately.",
+  "model_notices": {
+    "LICENSE-alkove-cue-1.txt": {
+      "source": "https://huggingface.co/alkove-ai/alkove-cue-1/resolve/0b404bbf29f3480ad7539de8bcbf36ea4b89a5b5/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    "NOTICE-alkove-cue-1.txt": {
+      "source": "https://huggingface.co/alkove-ai/alkove-cue-1/resolve/0b404bbf29f3480ad7539de8bcbf36ea4b89a5b5/NOTICE",
+      "sha256": "0ddcf776c99bc5f28ec69d3e2c8601227ab8078337af2ae537f6e7240d093f89"
+    },
+    "LICENSE-alkove-timbre-1.txt": {
+      "source": "https://huggingface.co/alkove-ai/alkove-timbre-1/resolve/c4770d4575c7e37306708351b18b39fb211b2c14/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    "NOTICE-alkove-timbre-1.txt": {
+      "source": "https://huggingface.co/alkove-ai/alkove-timbre-1/resolve/c4770d4575c7e37306708351b18b39fb211b2c14/NOTICE",
+      "sha256": "33f981864f16303b7fe5abe3e1ecfab6b52f7fd61433f129f4283ecd48d1d8d7"
+    },
+    "LICENSE-alkove-focus-1.txt": {
+      "source": "https://huggingface.co/alkove-ai/alkove-focus-1/resolve/bb6db3ecd63f322565c1b625635c762b1a5797cd/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    "NOTICE-alkove-focus-1.txt": {
+      "source": "https://huggingface.co/alkove-ai/alkove-focus-1/resolve/bb6db3ecd63f322565c1b625635c762b1a5797cd/NOTICE",
+      "sha256": "182e942c629995e567d588657aa03a8ebc66bfc0831ef5f60c2846fb625b054b"
+    }
+  }
+}

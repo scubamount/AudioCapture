@@ -4,7 +4,7 @@
 
 ## Offline MP4
 
-Open **Transcribe files…** to import the English model pack, preview one completed MP4, approve the job, and review timed text. The GUI, CLI, and MCP server share the local job service. [Operator steps](../../rust/README.md#transcribe-an-mp4-offline) · [Service](../../rust/src/bin/transcribe/local_batch.rs) · [Win32 panel](../../rust/src/native_controller/local_batch.rs)
+Choose **Transcribe**, then **Saved file**, to import the English model pack, transcribe one completed file, and review timed text. The GUI, CLI, and MCP server share the local job service. [Operator steps](../../rust/README.md#transcribe-an-mp4-offline) · [Service](../../rust/src/bin/transcribe/local_batch.rs) · [Win32 panel](../../rust/src/native_controller/local_batch.rs)
 
 The local worker opens the first audio track through Windows Media Foundation. It passes bounded 16 kHz mono PCM windows to the CPU recognizer. Selection, model discovery, and preview leave inference idle. The operator can import the pinned English pack from disk. Pack verification checks the configuration, tokenizer, and weights. [Decoder](../../rust/src/bin/transcribe/video.rs) · [Recognizer](../../rust/src/bin/transcribe/local_asr.rs) · [Pack verification](../../rust/src/bin/transcribe/model_pack.rs)
 

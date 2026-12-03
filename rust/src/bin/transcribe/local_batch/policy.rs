@@ -8,7 +8,8 @@ pub(super) const STATUS: &str = "batch.status";
 pub(super) const CANCEL: &str = "batch.cancel";
 pub(super) const FETCH: &str = "transcript.fetch";
 pub(super) const IMPORT: &str = "model.import";
-const OPERATIONS: &[&str] = &[TRANSCRIBE, STATUS, CANCEL, FETCH, IMPORT];
+pub(super) const DOWNLOAD: &str = "model.download";
+const OPERATIONS: &[&str] = &[TRANSCRIBE, STATUS, CANCEL, FETCH, IMPORT, DOWNLOAD];
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -37,13 +38,13 @@ impl Policy {
         if self.profiles.as_slice() != [PROFILE] {
             return Err(invalid("Choose the local-whisper profile for this grant."));
         }
-        if self.input_roots.is_empty()
+        if (self.input_roots.is_empty() && self.operations.as_slice() != [DOWNLOAD])
             || self.input_roots.len() > 64
             || self.output_roots.len() > 64
             || self.operations.len() > OPERATIONS.len()
         {
             return Err(invalid(
-                "Supply one to 64 local input roots and at most 64 output roots.",
+                "Supply local input roots unless this is a download-only grant. Use at most 64 roots of each kind.",
             ));
         }
         if self.operations.iter().any(|s| s == TRANSCRIBE) && self.output_roots.is_empty() {

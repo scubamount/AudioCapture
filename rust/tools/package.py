@@ -3,7 +3,7 @@
 Run from the Rust project:
     python tools/package.py --output C:/path/to/audio-capture.zip
 
-This builds both release executables with Cargo's locked, offline dependency set.
+This builds the release executables with Cargo's locked, offline dependency set.
 Registry source packages must already be available offline. The ZIP includes the
 operator guide, example transcription config, and optional local diarization
 script. The ZIP uses fixed timestamps, but the executables' bytes depend on
@@ -23,8 +23,24 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TARGET = "x86_64-pc-windows-msvc"
 FIXED_TIME = (2020, 1, 1, 0, 0, 0)
-BINARIES = ("audio-capture", "transcribe")
-SUPPORT_FILES = ("README.md", "config/transcription.example.json", "tools/diarize_local.py")
+BINARIES = ("audio-capture", "archive", "transcribe")
+SUPPORT_FILES = ("README.md", "Start Archive Preview.cmd", "config/transcription.example.json", "tools/diarize_local.py")
+
+ALKOVE = pathlib.Path("vendor/alkove")
+ALKOVE_VERSION = "0.6.0"
+ALKOVE_CRATES = {
+    "core": (
+        "LICENSE", "NOTICE",
+        *(f"{kind}-alkove-{model}-1.txt"
+          for model in ("cue", "timbre", "focus") for kind in ("LICENSE", "NOTICE")),
+    ),
+    "engine": ("LICENSE", "NOTICE"),
+}
+ALKOVE_NOTICES = {
+    f"licenses/alkove-{crate}-{ALKOVE_VERSION}/{name}": ALKOVE / "crates" / crate / name
+    for crate, names in ALKOVE_CRATES.items()
+    for name in names
+}
 
 # These published crates omit a license file. The sibling crates carry the
 # upstream text from the same source revision. Check the text before reuse.
@@ -57,16 +73,32 @@ def archive_entry(archive, name, data):
     archive.writestr(info, data, compresslevel=9)
 
 
+def check_binary_profile_path(name, data):
+    # Native codecs can embed Windows source paths as narrow or wide strings.
+    paths = data.lower().replace(b"\\", b"/")
+    if any(":/users/".encode(encoding) in paths for encoding in ("ascii", "utf-16le")):
+        raise RuntimeError(f"{name} contains a Windows profile path. Build in neutral directories.")
+
+
 def source_digest():
     """Identify the local inputs that can change the package."""
     paths = [ROOT / "Cargo.toml", ROOT / "Cargo.lock"]
     paths.extend(ROOT / name for name in SUPPORT_FILES)
-    for directory in (ROOT / "src", ROOT / ".cargo"):
+    alkove = ROOT / ALKOVE
+    paths.extend((alkove / "Cargo.toml", alkove / "UPSTREAM.json",
+                  alkove / "crates/core/models.json"))
+    paths.extend(ROOT / name for name in ALKOVE_NOTICES.values())
+    directories = [ROOT / "src", ROOT / ".cargo"]
+    build_scripts = [ROOT / "build.rs"]
+    for crate in ALKOVE_CRATES:
+        directory = alkove / "crates" / crate
+        paths.append(directory / "Cargo.toml")
+        directories.append(directory / "src")
+        build_scripts.append(directory / "build.rs")
+    for directory in directories:
         if directory.is_dir():
             paths.extend(path for path in directory.rglob("*") if path.is_file())
-    build_script = ROOT / "build.rs"
-    if build_script.exists():
-        paths.append(build_script)
+    paths.extend(script for script in build_scripts if script.is_file())
     digest = hashlib.sha256()
     for path in sorted(paths):
         name = path.relative_to(ROOT).as_posix().encode("utf-8")
@@ -160,7 +192,7 @@ def main():
     entries = {}
     index = ["# Runtime dependency inventory", "",
              "Cargo normal dependencies for " + TARGET + ".", "",
-             "License expressions come from published crate metadata.", "",
+             "License expressions come from Cargo package metadata.", "",
              "The optional diarization script uses a separate Python environment and local models.", ""]
     missing = []
     for package in packages:
@@ -209,13 +241,18 @@ def main():
         if not package.get("license"):
             missing.append(f"{label}: no declared license expression")
 
+    missing.extend(f"missing required notice: {name}"
+                   for name in sorted(ALKOVE_NOTICES.keys() - entries.keys()))
     if missing:
         raise RuntimeError("Notice collection incomplete:\n" + "\n".join(missing))
 
     entries["licenses/DEPENDENCIES.md"] = ("\n".join(index) + "\n").encode("utf-8")
     notice_count = len(entries)
     for name, binary in binaries.items():
-        entries[f"{name}.exe"] = binary.read_bytes()
+        entry = f"{name}.exe"
+        data = binary.read_bytes()
+        check_binary_profile_path(entry, data)
+        entries[entry] = data
     for name in SUPPORT_FILES:
         entries[name] = (ROOT / name).read_bytes()
     if source_digest() != before:

@@ -1,5 +1,6 @@
-//! Native controls for a completed local MP4. Every service request runs off the window thread.
+//! Native controls for offline file transcription. Worker requests run off the window thread.
 use super::*;
+use crate::native_window::library_setup::ModelReadiness;
 use crate::worker_launch::{EndpointSession, control};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -8,12 +9,15 @@ use std::{
     io::{Read, Write},
     path::Path,
     sync::mpsc::{self, Receiver, TryRecvError},
+    thread::JoinHandle,
     time::Duration,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::EN_KILLFOCUS;
 
 const PROFILE: &str = "local-whisper";
 const PAGE: u64 = 100;
 const STATUS_PERIOD: Duration = Duration::from_secs(2);
+const EDIT_IDLE: Duration = Duration::from_millis(350);
 
 struct Plan {
     grant: String,
@@ -30,21 +34,31 @@ struct Receipt {
 }
 
 enum Reply {
-    Model(bool),
-    Imported,
-    Preview(Plan),
+    Model(Result<ModelReadiness, String>),
+    Preview(Result<Plan, String>),
     Accepted(Receipt),
     Status(Value),
     Page(Value, u64),
-    Reopened(Option<Receipt>),
+    Reopened(Result<Option<Receipt>, String>),
 }
 
 #[derive(Default)]
 pub(super) struct Panel {
     opened: bool,
-    visible: bool,
+    model: Option<Result<ModelReadiness, String>>,
+    refresh_model: bool,
+    watch_model_setup: bool,
+    model_probe: Option<Receiver<Result<ModelReadiness, String>>>,
+    discovering: bool,
+    preview_at: Option<Instant>,
+    previewing: bool,
+    preview_failed: bool,
+    custom_output: bool,
+    editing_output: bool,
+    more: bool,
     busy: Option<Receiver<Result<Reply, String>>>,
     plan: Option<Plan>,
+    revoking: Vec<JoinHandle<()>>,
     job: Option<Receipt>,
     polling: bool,
     approving: bool,
@@ -73,13 +87,17 @@ fn request(
     control(group, action, grant, body)
 }
 
-fn grant(input: &Path, output: Option<&Path>, operations: &[&str]) -> Result<String, String> {
+fn grant(
+    input: Option<&Path>,
+    output: Option<&Path>,
+    operations: &[&str],
+) -> Result<String, String> {
     let result = request(
         "grants",
         "provision",
         None,
         json!({"policy":{
-            "input_roots":[input], "output_roots":output.into_iter().collect::<Vec<_>>(),
+            "input_roots":input.into_iter().collect::<Vec<_>>(), "output_roots":output.into_iter().collect::<Vec<_>>(),
             "profiles":[PROFILE],"operations":operations,"allow_headless_approval":true
         }}),
     )?;
@@ -101,9 +119,9 @@ fn commit(group: &str, grant: &str, plan_id: &str) -> Result<Value, String> {
     )
 }
 
-fn preview(file: String, output: String) -> Result<Reply, String> {
+fn preview(file: String, output: String) -> Result<Plan, String> {
     let access = grant(
-        Path::new(&file),
+        Some(Path::new(&file)),
         Some(Path::new(&output)),
         &[
             "batch.transcribe",
@@ -128,21 +146,20 @@ fn preview(file: String, output: String) -> Result<Reply, String> {
             .and_then(Value::as_str)
             .ok_or("The worker returned no file in the approved scope.")?;
         let output_dir = object_field(scope, "output_dir")?;
-        let revision = object_field(scope, "model_revision")?;
+        object_field(scope, "model_revision")?;
         if scope["provider"] != "local" || scope["profile_id"] != PROFILE {
             return Err("The worker did not select the local speech profile.".into());
         }
         let description = format!(
-            "Ready to transcribe locally with Whisper base.en ({:.12}).\r\nFirst audio track: {source}\r\nSave text and timed JSON in: {output_dir}",
-            revision
+            "Ready to transcribe locally with Whisper base.en (English).\r\nFile: {source}\r\nSave to: {output_dir}"
         );
-        Ok(Reply::Preview(Plan {
+        Ok(Plan {
             grant: access.clone(),
             id: object_field(&reply, "plan_id")?.into(),
             file,
             output,
             description,
-        }))
+        })
     })();
     if result.is_err() {
         revoke(&access);
@@ -150,18 +167,35 @@ fn preview(file: String, output: String) -> Result<Reply, String> {
     result
 }
 
-fn install(dir: String) -> Result<Reply, String> {
-    let path = Path::new(&dir);
-    let access = grant(path, None, &["model.import"])?;
+enum SetupSource {
+    Download,
+    Zip(PathBuf),
+    Folder(PathBuf),
+}
+
+fn install(source: SetupSource) -> Result<ModelReadiness, String> {
+    let (input, permission, body) = match &source {
+        SetupSource::Download => (
+            None,
+            "model.download",
+            json!({"operation":"download_model"}),
+        ),
+        SetupSource::Zip(p) => (
+            Some(p.as_path()),
+            "model.import",
+            json!({"operation":"import_model","source_file":p}),
+        ),
+        SetupSource::Folder(p) => (
+            Some(p.as_path()),
+            "model.import",
+            json!({"operation":"import_model","source_dir":p}),
+        ),
+    };
+    let access = grant(input, None, &[permission])?;
     let result = (|| {
-        let plan = request(
-            "profile",
-            "preview",
-            Some(&access),
-            json!({"operation":"import_model","source_dir":path}),
-        )?;
+        let plan = request("profile", "preview", Some(&access), body)?;
         commit("profile", &access, object_field(&plan, "plan_id")?)?;
-        Ok(Reply::Imported)
+        library_setup::model_readiness()
     })();
     revoke(&access);
     result
@@ -233,10 +267,10 @@ fn submit_approved(path: &Path, access: String, id: &str) -> Result<Receipt, Str
     })
 }
 
-fn reopen() -> Result<Reply, String> {
+fn reopen() -> Result<Option<Receipt>, String> {
     let entries = match fs::read_dir(state_dir()?) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Reply::Reopened(None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
     let mut latest = None;
@@ -252,7 +286,7 @@ fn reopen() -> Result<Reply, String> {
         }
     }
     let Some(path) = latest else {
-        return Ok(Reply::Reopened(None));
+        return Ok(None);
     };
     let mut bytes = Vec::new();
     fs::File::open(&path)
@@ -267,17 +301,7 @@ fn reopen() -> Result<Reply, String> {
         SavedJob::Approved { grant, plan } => submit_approved(&path, grant, &plan)?,
         SavedJob::Accepted { grant, batch } => Receipt { grant, batch },
     };
-    Ok(Reply::Reopened(Some(job)))
-}
-
-fn model_status() -> Result<Reply, String> {
-    let response = request("profile", "model_list", None, json!({}))?;
-    let installed = response["models"]
-        .as_array()
-        .ok_or("Invalid model list.")?
-        .iter()
-        .any(|m| m["installed"] == true);
-    Ok(Reply::Model(installed))
+    Ok(Some(job))
 }
 
 fn format_page(response: &Value) -> Result<String, String> {
@@ -301,17 +325,75 @@ fn format_page(response: &Value) -> Result<String, String> {
 
 impl Panel {
     pub(super) fn needs_tick(&self) -> bool {
-        self.busy.is_some() || (self.visible && self.polling) || self.endpoint.is_some()
+        self.busy.is_some()
+            || self.refresh_model
+            || self.watch_model_setup
+            || self.model_probe.is_some()
+            || self.polling
+            || self.endpoint.is_some()
+            || (self.preview_at.is_some() && self.can_preview())
     }
 
     pub(super) fn approving(&self) -> bool {
         self.approving
+            || self.previewing
+            || self.revoking.iter().any(|worker| !worker.is_finished())
+    }
+
+    fn checked_model(&self) -> Option<&ModelReadiness> {
+        self.model.as_ref()?.as_ref().ok()
+    }
+
+    pub(super) fn model_ready(&self) -> bool {
+        self.checked_model()
+            .is_some_and(|model| model.whisper == "ready")
+    }
+
+    pub(super) fn people_status(&self) -> &'static str {
+        match &self.model {
+            Some(Ok(model)) => match model.people.as_str() {
+                "ready" => "ready",
+                "missing" => "missing",
+                "invalid" => "invalid",
+                _ => "unavailable",
+            },
+            Some(Err(_)) => "unavailable",
+            None => "checking",
+        }
+    }
+
+    pub(super) fn refresh_model(&mut self, view: &View) {
+        self.refresh_model = true;
+        self.watch_model_setup = library_setup::model_job_pending();
+        if !self.watch_model_setup
+            && let Some(model) = library_setup::checked_readiness()
+        {
+            // Settings has just verified the same files in its background job.
+            self.refresh_model = false;
+            self.model_probe = None;
+            self.report_model(view, Ok(model));
+            self.controls(view);
+            return;
+        }
+        self.start_model_refresh(view);
+    }
+
+    fn start_model_refresh(&mut self, view: &View) {
+        if self.refresh_model && !self.watch_model_setup && self.model_probe.is_none() {
+            self.refresh_model = false;
+            set_changed(view, LOCAL_MODEL, "Checking the English speech model…");
+            let (tx, rx) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let _ = tx.send(library_setup::model_readiness());
+            });
+            self.model_probe = Some(rx);
+        }
     }
 
     fn spawn(&mut self, job: impl FnOnce() -> Result<Reply, String> + Send + 'static) {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            if let Err(mpsc::SendError(Ok(Reply::Preview(plan)))) = tx.send(job()) {
+            if let Err(mpsc::SendError(Ok(Reply::Preview(Ok(plan))))) = tx.send(job()) {
                 revoke(&plan.grant);
             }
         });
@@ -322,90 +404,240 @@ impl Panel {
         self.busy.is_none() && !self.polling && self.endpoint.is_none()
     }
 
-    fn controls(&self, view: &View) {
-        if !view.visible(LOCAL_INPUT) {
+    fn can_preview(&self) -> bool {
+        self.model_ready() && self.editable() && self.job.is_none()
+    }
+
+    fn can_edit_paths(&self) -> bool {
+        self.editable() || self.discovering || self.previewing
+    }
+
+    pub(super) fn controls(&self, view: &View) {
+        let live = view.local_live_page();
+        if !live && !view.visible(LOCAL_TITLE) {
             return;
         }
         let interactive = self.endpoint.is_some();
-        for id in [
-            ENDPOINT_REPLY_LABEL,
-            ENDPOINT_REPLY,
-            ENDPOINT_SEND,
-            ENDPOINT_CLOSE,
-        ] {
-            view.set_visible(id, interactive);
-        }
         let editable = self.editable();
+        let selected = !text(view, LOCAL_INPUT).trim().is_empty();
+        let has_text = |id| unsafe { GetWindowTextLengthW(view.get(id) as Hwnd) > 0 };
+        let setup = (live || (selected || self.more) && !interactive) && !self.model_ready();
+        let action = self
+            .checked_model()
+            .is_some_and(|model| model.local_copy.is_some() || model.download_bytes != 0);
+        let retry = selected && self.preview_failed && self.can_preview();
+        let status = has_text(LOCAL_STATUS);
+        let review = has_text(LOCAL_REVIEW);
+        for (ids, show) in [
+            (&[LOCAL_INPUT_LABEL, LOCAL_INPUT][..], !interactive),
+            (
+                &[LOCAL_OUTPUT_SUMMARY, LOCAL_OUTPUT_EDIT],
+                selected && !interactive,
+            ),
+            (
+                &[LOCAL_OUTPUT_LABEL, LOCAL_OUTPUT, LOCAL_OUTPUT_BROWSE],
+                selected && self.editing_output && !interactive,
+            ),
+            (
+                &[LOCAL_MODEL_LABEL, LOCAL_MODEL],
+                setup || (!live && self.more && !interactive),
+            ),
+            (&[LOCAL_DOWNLOAD], setup && action),
+            (&[LOCAL_IMPORT], setup && self.model.is_some()),
+            (&[LOCAL_MODEL_BROWSE], setup && self.more && !live),
+            (&[LOCAL_RECHECK], !live && self.more),
+            (
+                &[LOCAL_SERVER_NOTE, ENDPOINT_FILES, ENDPOINT_QUEUE],
+                self.more,
+            ),
+            (&[LOCAL_PREVIEW], retry),
+            (&[LOCAL_APPROVE], self.plan.is_some() && !interactive),
+            (&[LOCAL_CANCEL], self.polling),
+            (&[LOCAL_STATUS_LABEL, LOCAL_STATUS], status),
+            (&[LOCAL_REVIEW_LABEL, LOCAL_REVIEW], review),
+            (&[LOCAL_PREVIOUS], self.offset > 0),
+            (&[LOCAL_NEXT], self.next.is_some()),
+            (
+                &[
+                    ENDPOINT_REPLY_LABEL,
+                    ENDPOINT_REPLY,
+                    ENDPOINT_SEND,
+                    ENDPOINT_CLOSE,
+                ],
+                interactive,
+            ),
+        ] {
+            for &id in ids {
+                view.set_visible(id, show);
+            }
+        }
+        set_changed(
+            view,
+            LOCAL_INPUT_BROWSE,
+            if selected {
+                "Choose another file…"
+            } else {
+                "Choose file…"
+            },
+        );
+        set_changed(
+            view,
+            LOCAL_OUTPUT_SUMMARY,
+            &if self.custom_output {
+                format!("Save to: {}", text(view, LOCAL_OUTPUT).trim())
+            } else {
+                "Save beside the recording".into()
+            },
+        );
+        set_changed(
+            view,
+            LOCAL_OUTPUT_EDIT,
+            if self.editing_output {
+                "Hide folder editor"
+            } else {
+                "Change save folder…"
+            },
+        );
+        set_changed(view, LOCAL_PREVIEW, "Try again");
+        set_changed(
+            view,
+            LOCAL_MORE,
+            if self.more {
+                "Fewer options"
+            } else {
+                "More options"
+            },
+        );
+        set_changed(
+            view,
+            LOCAL_REVIEW_LABEL,
+            if interactive {
+                "Server response"
+            } else {
+                "Transcript"
+            },
+        );
+        enabled(view, LOCAL_MORE, !interactive);
+        for id in [LOCAL_RECHECK, ENDPOINT_FILES, ENDPOINT_QUEUE] {
+            enabled(view, id, editable);
+        }
+        for id in [LOCAL_DOWNLOAD, LOCAL_IMPORT, LOCAL_MODEL_BROWSE] {
+            enabled(
+                view,
+                id,
+                editable
+                    && !self.model_ready()
+                    && self.model_probe.is_none()
+                    && !self.watch_model_setup,
+            );
+        }
         for id in [
             LOCAL_INPUT,
             LOCAL_INPUT_BROWSE,
             LOCAL_OUTPUT,
             LOCAL_OUTPUT_BROWSE,
-            LOCAL_PREVIEW,
-            LOCAL_MODEL,
-            LOCAL_MODEL_BROWSE,
-            LOCAL_IMPORT,
-            ENDPOINT_FILES,
-            ENDPOINT_QUEUE,
+            LOCAL_OUTPUT_EDIT,
         ] {
-            enabled(view, id, editable);
+            enabled(view, id, self.can_edit_paths());
         }
-        enabled(view, LOCAL_APPROVE, editable && self.plan.is_some());
+        enabled(view, LOCAL_PREVIEW, retry);
+        enabled(
+            view,
+            LOCAL_APPROVE,
+            editable && self.model_ready() && self.plan.is_some(),
+        );
         enabled(view, LOCAL_CANCEL, self.polling && self.job.is_some());
         enabled(view, LOCAL_PREVIOUS, editable && self.offset > 0);
         enabled(view, LOCAL_NEXT, editable && self.next.is_some());
     }
 
-    pub(super) fn panel(&mut self, view: &View, open: bool, current: bool) {
-        self.visible = open;
-        if !open {
-            return;
-        }
+    pub(super) fn open(&mut self, view: &View) {
         if !self.opened {
             self.opened = true;
-            let configured = text(view, LIVE_OUTPUT_DIR);
-            let output = if configured.trim().is_empty() {
-                text(view, FOLDER)
-            } else {
-                configured
-            };
-            set_text(view, LOCAL_OUTPUT, &output);
-            self.spawn(reopen);
-        } else if current && self.editable() {
-            self.discard_plan();
-            self.next = None;
-            self.offset = 0;
-            self.spawn(reopen);
+            self.discovering = true;
+            self.spawn(|| Ok(Reply::Reopened(reopen())));
         }
         self.controls(view);
     }
 
     fn discard_plan(&mut self) {
         if let Some(old) = self.plan.take() {
-            std::thread::spawn(move || revoke(&old.grant));
+            self.retire_plan(old);
         }
     }
 
-    fn changed(&mut self, view: &View) {
-        if self.plan.is_some() {
-            self.discard_plan();
-            set_text(
-                view,
-                LOCAL_STATUS,
-                "Selection changed. Preview the new local job.",
-            );
-        }
+    fn retire_plan(&mut self, plan: Plan) {
+        self.revoking.retain(|worker| !worker.is_finished());
+        self.revoking
+            .push(std::thread::spawn(move || revoke(&plan.grant)));
+    }
+
+    fn changed(&mut self, view: &View, idle: Duration) {
+        self.discard_plan();
+        self.preview_at = Some(Instant::now() + idle);
+        self.preview_failed = false;
+        self.job = None;
+        self.next = None;
+        self.offset = 0;
+        set_changed(view, LOCAL_STATUS, "");
+        set_changed(view, LOCAL_REVIEW, "");
         self.controls(view);
     }
 
-    fn start_preview(&mut self, view: &View) {
+    fn selection_changed(&mut self, view: &View, id: i32, idle: Duration) {
+        if id == LOCAL_OUTPUT {
+            self.custom_output = !text(view, LOCAL_OUTPUT).trim().is_empty();
+        } else if !self.custom_output {
+            let input = text(view, LOCAL_INPUT);
+            set_changed(view, LOCAL_OUTPUT, &Self::default_output(input.trim()));
+        }
+        self.changed(view, idle);
+    }
+
+    fn default_output(file: &str) -> String {
+        Path::new(file)
+            .parent()
+            .unwrap_or(Path::new(""))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn selection(&self, view: &View) -> (String, String) {
         let file = text(view, LOCAL_INPUT).trim().to_owned();
-        let output = text(view, LOCAL_OUTPUT).trim().to_owned();
-        if file.is_empty() || output.is_empty() {
+        let output = if self.custom_output {
+            text(view, LOCAL_OUTPUT).trim().to_owned()
+        } else {
+            Self::default_output(&file)
+        };
+        (file, output)
+    }
+
+    fn finish_edit(&mut self, view: &View) {
+        if let Some(at) = &mut self.preview_at {
+            *at = Instant::now();
+        }
+        self.prepare_selection(view);
+    }
+
+    fn prepare_selection(&mut self, view: &View) {
+        if self.preview_at.is_some_and(|at| Instant::now() >= at) && self.can_preview() {
+            self.start_preview(view);
+        }
+    }
+
+    fn start_preview(&mut self, view: &View) {
+        self.preview_at = None;
+        self.preview_failed = false;
+        let (file, output) = self.selection(view);
+        if file.is_empty() {
+            return;
+        }
+        if output.is_empty() {
+            self.preview_failed = true;
             set_text(
                 view,
                 LOCAL_STATUS,
-                "Choose an MP4 file and an existing output folder.",
+                "Choose a file and an existing folder for the transcript.",
             );
             return;
         }
@@ -418,17 +650,137 @@ impl Panel {
             "Checking the selected file, output folder and local model…",
         );
         set_text(view, LOCAL_REVIEW, "");
-        self.spawn(move || preview(file, output));
+        self.previewing = true;
+        self.spawn(move || Ok(Reply::Preview(preview(file, output))));
+    }
+
+    fn check_model(&mut self, view: &View) {
+        self.discard_plan();
+        if self.job.is_none() && !text(view, LOCAL_INPUT).trim().is_empty() {
+            self.preview_at = Some(Instant::now());
+            set_changed(view, LOCAL_STATUS, "");
+        }
+        self.refresh_model = true;
+        self.watch_model_setup = library_setup::model_job_pending();
+        self.start_model_refresh(view);
+    }
+
+    fn setup(&mut self, view: &View, id: i32) {
+        let (source, progress) = match id {
+            LOCAL_DOWNLOAD => {
+                let Some(model) = self.checked_model() else {
+                    return;
+                };
+                if let Some(path) = &model.local_copy {
+                    let source = if path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+                    {
+                        SetupSource::Zip(path.clone())
+                    } else {
+                        SetupSource::Folder(path.clone())
+                    };
+                    (
+                        source,
+                        "Installing the verified English model from this computer. No download needed…",
+                    )
+                } else if model.download_bytes > 0 {
+                    (
+                        SetupSource::Download,
+                        "Downloading and verifying the English speech model. No audio is sent…",
+                    )
+                } else {
+                    return;
+                }
+            }
+            LOCAL_IMPORT => {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import the English model ZIP")
+                    .add_filter("AudioCapture model ZIP", &["zip"])
+                    .pick_file()
+                else {
+                    return;
+                };
+                (
+                    SetupSource::Zip(path),
+                    "Verifying the model ZIP and installing it locally…",
+                )
+            }
+            _ => {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import the extracted English model folder")
+                    .pick_folder()
+                else {
+                    return;
+                };
+                (
+                    SetupSource::Folder(path),
+                    "Verifying the model folder and installing it locally…",
+                )
+            }
+        };
+        self.discard_plan();
+        set_text(view, LOCAL_MODEL, progress);
+        self.approving = true;
+        self.spawn(move || Ok(Reply::Model(install(source))));
+    }
+
+    fn report_model(&mut self, view: &View, result: Result<ModelReadiness, String>) {
+        match &result {
+            Ok(model) => {
+                let state = match model.whisper.as_str() {
+                    "ready" => "Ready. The English speech model is installed and verified.",
+                    "missing" => "Not installed. Whisper base.en turns English speech into text.",
+                    "invalid" => {
+                        "Needs repair. The English speech model did not pass verification."
+                    }
+                    _ => {
+                        "Could not verify the English speech model. Check access to the model folder."
+                    }
+                };
+                if model.local_copy.is_some() {
+                    set_text(
+                        view,
+                        LOCAL_MODEL,
+                        &format!(
+                            "{state} A verified copy is on this computer. No download needed."
+                        ),
+                    );
+                    set_changed(view, LOCAL_DOWNLOAD, "Install Whisper (no download)");
+                } else if model.download_bytes != 0 {
+                    let mb = model.download_bytes as f64 / 1_000_000.0;
+                    set_text(
+                        view,
+                        LOCAL_MODEL,
+                        &format!(
+                            "{state} Download {mb:.1} MB or use your own model files. No audio is sent."
+                        ),
+                    );
+                    set_changed(
+                        view,
+                        LOCAL_DOWNLOAD,
+                        &format!("Download Whisper ({mb:.1} MB)"),
+                    );
+                } else {
+                    set_text(view, LOCAL_MODEL, state);
+                }
+            }
+            Err(error) => set_text(
+                view,
+                LOCAL_MODEL,
+                &format!("Model setup needs attention: {error}"),
+            ),
+        }
+        self.model = Some(result);
     }
 
     fn accept(&mut self, view: &View) {
         let Some(plan) = self.plan.as_ref() else {
             return;
         };
-        if plan.file != text(view, LOCAL_INPUT).trim()
-            || plan.output != text(view, LOCAL_OUTPUT).trim()
-        {
-            self.changed(view);
+        let (file, output) = self.selection(view);
+        if plan.file != file || plan.output != output {
+            self.changed(view, EDIT_IDLE);
             return;
         }
         // Record the approval before submitting it. The same key can recover a lost receipt.
@@ -472,7 +824,7 @@ impl Panel {
         }
     }
 
-    fn endpoint(&mut self, view: &View, selected: bool) {
+    fn endpoint(&mut self, view: &View, selected: bool, portable_folder: &Path) {
         let files = if selected {
             let Some(files) = rfd::FileDialog::new()
                 .set_title("Select files for the configured endpoint")
@@ -490,7 +842,9 @@ impl Panel {
             None
         };
         self.discard_plan();
-        let config = super::live::batch_transcription_config(view);
+        self.preview_at = None;
+        self.preview_failed = true;
+        let config = super::live::batch_transcription_config(view, portable_folder);
         match EndpointSession::start(files.as_deref(), config.as_ref()) {
             Ok(session) => {
                 self.log.clear();
@@ -508,13 +862,26 @@ impl Panel {
         }
     }
 
-    pub(super) fn command(&mut self, view: &View, id: i32, notification: u16) {
-        if !view.visible(LOCAL_INPUT) {
+    pub(super) fn command(
+        &mut self,
+        view: &View,
+        id: i32,
+        notification: u16,
+        portable_folder: &Path,
+    ) {
+        if (!view.visible(LOCAL_TITLE) && !view.local_live_page()) || !view.visible(id) {
             return;
         }
-        if notification == EN_CHANGE as u16 && matches!(id, LOCAL_INPUT | LOCAL_OUTPUT) {
-            self.changed(view);
-            return;
+        if matches!(id, LOCAL_INPUT | LOCAL_OUTPUT) && self.can_edit_paths() {
+            if notification == EN_CHANGE as u16 {
+                self.selection_changed(view, id, EDIT_IDLE);
+                return;
+            }
+            if notification == EN_KILLFOCUS as u16 {
+                self.finish_edit(view);
+                self.controls(view);
+                return;
+            }
         }
         if notification != BN_CLICKED {
             return;
@@ -540,66 +907,79 @@ impl Panel {
                 LOCAL_STATUS,
                 "Requesting cancellation at the next inference checkpoint...",
             );
-        } else if self.editable() {
+        } else if id == LOCAL_MORE && self.endpoint.is_none() {
+            self.more = !self.more;
+        } else if self.editable()
+            || (self.can_edit_paths()
+                && matches!(
+                    id,
+                    LOCAL_INPUT_BROWSE | LOCAL_OUTPUT_BROWSE | LOCAL_OUTPUT_EDIT
+                ))
+        {
             match id {
                 LOCAL_INPUT_BROWSE => {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Select an MP4 for local transcription")
-                        .add_filter("MP4 video", &["mp4"])
-                        .pick_file()
+                    let current = text(view, LOCAL_INPUT);
+                    let mut dialog = rfd::FileDialog::new()
+                        .set_title("Choose a file to transcribe on this computer")
+                        .add_filter(
+                            "Audio and video (WAV, MP3, M4A, MP4, FLAC, Opus)",
+                            audio_capture::LOCAL_TRANSCRIPTION_EXTENSIONS,
+                        );
+                    if let Some(dir) = Path::new(&current)
+                        .parent()
+                        .filter(|p| p.is_dir())
+                        .map(Path::to_owned)
+                        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
                     {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if let Some(path) = dialog.pick_file() {
                         set_text(view, LOCAL_INPUT, &path.to_string_lossy());
-                        self.changed(view);
+                        self.selection_changed(view, LOCAL_INPUT, Duration::ZERO);
+                        self.prepare_selection(view);
                     }
                 }
-                LOCAL_OUTPUT_BROWSE | LOCAL_MODEL_BROWSE => {
+                LOCAL_OUTPUT_EDIT => {
+                    self.editing_output = !self.editing_output;
+                    if !self.custom_output {
+                        let (_, output) = self.selection(view);
+                        set_changed(view, LOCAL_OUTPUT, &output);
+                    }
+                    if !self.editing_output {
+                        self.finish_edit(view);
+                    }
+                }
+                LOCAL_OUTPUT_BROWSE => {
                     if let Some(path) = rfd::FileDialog::new()
-                        .set_title(if id == LOCAL_MODEL_BROWSE {
-                            "Select the extracted Whisper base.en model folder"
-                        } else {
-                            "Select an existing transcript folder"
-                        })
+                        .set_title("Select an existing transcript folder")
                         .pick_folder()
                     {
-                        set_text(
-                            view,
-                            if id == LOCAL_MODEL_BROWSE {
-                                LOCAL_MODEL
-                            } else {
-                                LOCAL_OUTPUT
-                            },
-                            &path.to_string_lossy(),
-                        );
-                        self.changed(view);
+                        set_text(view, LOCAL_OUTPUT, &path.to_string_lossy());
+                        self.selection_changed(view, LOCAL_OUTPUT, Duration::ZERO);
+                        self.prepare_selection(view);
                     }
                 }
-                LOCAL_IMPORT => {
-                    let dir = text(view, LOCAL_MODEL).trim().to_owned();
-                    if dir.is_empty() {
-                        set_text(
-                            view,
-                            LOCAL_STATUS,
-                            "Extract the base.en model pack. Choose its folder and select Import base.en pack.",
-                        );
-                    } else {
-                        self.discard_plan();
-                        set_text(
-                            view,
-                            LOCAL_STATUS,
-                            "Verifying and importing the local base.en model pack…",
-                        );
-                        self.spawn(move || install(dir));
-                    }
+                LOCAL_IMPORT | LOCAL_MODEL_BROWSE | LOCAL_DOWNLOAD
+                    if !self.model_ready()
+                        && self.model_probe.is_none()
+                        && !self.watch_model_setup =>
+                {
+                    self.setup(view, id)
                 }
-                LOCAL_PREVIEW => self.start_preview(view),
-                LOCAL_APPROVE => self.accept(view),
+                LOCAL_RECHECK => self.check_model(view),
+                LOCAL_PREVIEW if self.preview_failed && self.can_preview() => {
+                    self.start_preview(view)
+                }
+                LOCAL_APPROVE if self.model_ready() => self.accept(view),
                 LOCAL_PREVIOUS => self.fetch(self.offset.saturating_sub(PAGE)),
                 LOCAL_NEXT => {
                     if let Some(next) = self.next {
                         self.fetch(next);
                     }
                 }
-                ENDPOINT_FILES | ENDPOINT_QUEUE => self.endpoint(view, id == ENDPOINT_FILES),
+                ENDPOINT_FILES | ENDPOINT_QUEUE => {
+                    self.endpoint(view, id == ENDPOINT_FILES, portable_folder)
+                }
                 _ => {}
             }
         }
@@ -608,33 +988,44 @@ impl Panel {
 
     fn update(&mut self, view: &View, reply: Reply) -> Result<(), String> {
         match reply {
-            Reply::Reopened(Some(job)) => {
-                self.job = Some(job);
-                self.polling = true;
-                self.check = None;
-                set_text(view, LOCAL_STATUS, "Opening the last local job…");
+            Reply::Reopened(job) => {
+                self.discovering = false;
+                if let Some(job) = job?
+                    && self.preview_at.is_none()
+                {
+                    self.job = Some(job);
+                    self.polling = true;
+                    self.check = None;
+                    set_text(view, LOCAL_STATUS, "Opening the last local job…");
+                } else if self.preview_at.is_none()
+                    && self.job.is_none()
+                    && !text(view, LOCAL_INPUT).trim().is_empty()
+                {
+                    self.preview_at = Some(Instant::now());
+                }
             }
-            Reply::Reopened(None) => self.spawn(model_status),
-            Reply::Model(installed) => {
-                set_text(
-                    view,
-                    LOCAL_STATUS,
-                    if installed {
-                        "Local Whisper base.en is ready. Select an MP4 and preview the job."
+            Reply::Model(model) => {
+                self.report_model(view, model);
+            }
+            Reply::Preview(result) => match result {
+                Ok(plan) => {
+                    let (file, output) = self.selection(view);
+                    if self.preview_at.is_some() || plan.file != file || plan.output != output {
+                        self.retire_plan(plan);
+                        if self.preview_at.is_none() {
+                            self.changed(view, EDIT_IDLE);
+                        }
                     } else {
-                        "Extract the English base.en model pack. Select its folder below and choose Import base.en pack."
-                    },
-                );
-            }
-            Reply::Imported => set_text(
-                view,
-                LOCAL_STATUS,
-                "Model installed. Local Whisper base.en is ready.",
-            ),
-            Reply::Preview(plan) => {
-                set_text(view, LOCAL_STATUS, &plan.description);
-                self.plan = Some(plan);
-            }
+                        set_text(view, LOCAL_STATUS, &plan.description);
+                        self.plan = Some(plan);
+                    }
+                }
+                Err(e) if self.preview_at.is_none() => {
+                    self.preview_failed = true;
+                    set_text(view, LOCAL_STATUS, &e);
+                }
+                Err(_) => {}
+            },
             Reply::Accepted(job) => {
                 self.plan = None; // Keep the grant for status, review and restart.
                 self.job = Some(job.clone());
@@ -725,14 +1116,19 @@ impl Panel {
         if let Some(rx) = &self.busy {
             let reply = match rx.try_recv() {
                 Ok(reply) => Some(reply),
-                Err(TryRecvError::Disconnected) => Some(Err(
-                    "The worker connection closed. Reopen the current job.".into(),
-                )),
+                Err(TryRecvError::Disconnected) => Some(if self.previewing {
+                    Ok(Reply::Preview(Err(
+                        "The worker connection closed. Try again.".into(),
+                    )))
+                } else {
+                    Err("The worker connection closed. Reopen the current job.".into())
+                }),
                 Err(TryRecvError::Empty) => None,
             };
             if let Some(reply) = reply {
                 self.busy = None;
                 self.approving = false;
+                self.previewing = false;
                 if let Err(e) = reply.and_then(|r| self.update(view, r)) {
                     self.polling = false;
                     self.cancel_requested = false;
@@ -740,8 +1136,24 @@ impl Panel {
                 }
             }
         }
-        if self.visible
-            && self.polling
+        if self.watch_model_setup && !library_setup::model_job_pending() {
+            self.refresh_model(view);
+        }
+        if let Some(probe) = &self.model_probe {
+            let reply = match probe.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("Model status worker stopped before replying.".into()))
+                }
+            };
+            if let Some(result) = reply {
+                self.model_probe = None;
+                self.report_model(view, result);
+            }
+        }
+        self.start_model_refresh(view);
+        if self.polling
             && self.busy.is_none()
             && (self.cancel_requested || self.check.is_none_or(|t| t.elapsed() >= STATUS_PERIOD))
         {
@@ -765,13 +1177,26 @@ impl Panel {
         } else if !self.polling {
             self.cancel_requested = false;
         }
+        self.prepare_selection(view);
         self.controls(view);
     }
 }
 
 impl Drop for Panel {
     fn drop(&mut self) {
-        self.discard_plan();
+        // Drain an unpublished preview before the GUI process can exit with its grant.
+        if self.previewing
+            && let Some(rx) = self.busy.take()
+            && let Ok(Ok(Reply::Preview(Ok(plan)))) = rx.recv()
+        {
+            revoke(&plan.grant);
+        }
+        if let Some(plan) = self.plan.take() {
+            revoke(&plan.grant);
+        }
+        for worker in self.revoking.drain(..) {
+            let _ = worker.join();
+        }
     }
 }
 

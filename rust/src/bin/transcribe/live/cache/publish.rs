@@ -1,5 +1,5 @@
 use super::storage::{create_file, open_owned, read_json, rename, unlink_owned, write_json};
-use super::{CHECKPOINT, Interval, JOURNAL, LiveCache, META, PARTIAL, Result};
+use super::{CHECKPOINT, Interval, JOURNAL, LiveCache, META, PARTIAL, Result, draft};
 use crate::{attribution::model::new_id, jobs::digest};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -17,6 +17,21 @@ struct Publication {
     number: u32,
     text_sha256: String,
     journal_sha256: String,
+}
+
+pub(in crate::live) struct Finished {
+    pub text: PathBuf,
+    publication: Publication,
+}
+
+impl Finished {
+    pub fn into_paths(self) -> (PathBuf, PathBuf, String) {
+        (
+            self.text,
+            self.publication.index(),
+            self.publication.journal_sha256,
+        )
+    }
 }
 
 impl Publication {
@@ -220,6 +235,8 @@ impl LiveCache {
         // A previous attempt may have safely published one of the two files.
         // Never alter an output in that directory when the user changes it.
         self.clear_stages()?;
+        draft::clear(&self.owner.path, &self.meta, false)?;
+        self.draft = None;
         unlink_owned(&self.owner.path.join(INTENT))?;
         self.meta.output = output;
         write_json(&self.owner.path, META, &self.meta)
@@ -238,18 +255,29 @@ impl LiveCache {
         ] {
             unlink_owned(&self.owner.path.join(name))?;
         }
-        Ok(())
+        draft::clear(&self.owner.path, &self.meta, true)
     }
 
-    pub(super) fn publish(&mut self) -> Result<PathBuf> {
+    fn completed(&self, publication: Publication) -> Finished {
+        // A reader can deny deletion of either partial. After the verified
+        // receipt is durable, report the final path and allow cleanup on retry.
+        if let Err(error) = self.release_recovery_files() {
+            eprintln!("Final transcript saved; cleanup deferred: {error}");
+        }
+        Finished {
+            text: publication.text(),
+            publication,
+        }
+    }
+
+    pub(super) fn publish(&mut self) -> Result<Finished> {
         if self.poisoned || self.lock.is_none() || !self.state.sealed {
             return Err("Only a sealed live transcript can be published".into());
         }
         if Self::published(&self.owner.path)? {
             let p = self.owned_receipt(RECEIPT)?;
             p.verify_files()?;
-            self.release_recovery_files()?;
-            return Ok(p.text());
+            return Ok(self.completed(p));
         }
 
         let p = if exists(&self.owner.path.join(INTENT))? {
@@ -261,7 +289,7 @@ impl LiveCache {
                 interval: self.meta.interval.clone(),
                 directory: self.meta.output.clone(),
                 number: 0,
-                text_sha256: digest(open_owned(&self.partial_path(), false)?)?,
+                text_sha256: digest(open_owned(&self.recovery_text_path(), false)?)?,
                 journal_sha256: digest(open_owned(&self.owner.path.join(JOURNAL), false)?)?,
             };
             while exists(&p.text())? || exists(&p.index())? {
@@ -284,13 +312,13 @@ impl LiveCache {
         copy_new(
             &self.owner.path,
             "stage-text.json",
-            &self.partial_path(),
+            &self.recovery_text_path(),
             &p.text(),
             &p.text_sha256,
         )?;
         p.verify_files()?;
+        self.draft = None;
         write_json(&self.owner.path, RECEIPT, &p)?;
-        self.release_recovery_files()?;
-        Ok(p.text())
+        Ok(self.completed(p))
     }
 }

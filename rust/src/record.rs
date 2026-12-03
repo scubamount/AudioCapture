@@ -9,13 +9,14 @@ use live::{Activities, Command, Consumers, next_id};
 
 use crate::{capture, encode, markers, monitor, sources};
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RATE: u64 = 48_000;
+pub const SAMPLE_RATE: u64 = RATE;
 const BLOCK: u64 = 480;
 const LATENCY: u64 = RATE / 5;
 const MAX_AHEAD: u64 = RATE * 10;
@@ -63,6 +64,7 @@ pub struct Config {
     pub separate: bool,
     pub mixed: bool,
     pub skip_silence: bool,
+    pub segment_seconds: u64,
     pub monitor: Option<String>,
     pub monitor_only: bool,
 }
@@ -73,6 +75,7 @@ struct Shared {
     controls_pending: AtomicBool,
     recording_route_error: Option<String>,
     activated: AtomicBool,
+    active_sources: AtomicUsize,
     receipts: live::RecordingReceipts,
     stop: AtomicBool,
     cutoff: Mutex<Option<Instant>>,
@@ -145,6 +148,7 @@ impl Session {
             controls_pending: AtomicBool::new(false),
             recording_route_error,
             activated: AtomicBool::new(false),
+            active_sources: AtomicUsize::new(0),
             receipts: Default::default(),
             stop: AtomicBool::new(false),
             cutoff: Mutex::new(None),
@@ -189,6 +193,14 @@ impl Session {
     /// Return the next finalized recording or its error. Polling consumes one receipt.
     pub fn take_recording_result(&self) -> Option<Result<PathBuf, String>> {
         self.shared.receipts.lock().unwrap().pop_front()
+    }
+    /// Sources whose capture worker opened and has not ended, as of the last meter sample.
+    pub fn active_source_count(&self) -> usize {
+        if self.is_finished() {
+            0
+        } else {
+            self.shared.active_sources.load(Ordering::Relaxed)
+        }
     }
     pub fn has_activated(&self) -> bool {
         self.shared.activated.load(Ordering::Acquire)
@@ -391,7 +403,7 @@ fn set_status(shared: &Shared, message: impl Into<String>) {
     *shared.status.lock().unwrap() = message.into();
 }
 
-fn safe_name(name: &str) -> String {
+pub fn safe_name(name: &str) -> String {
     let result: String = name
         .chars()
         .map(|c| {
@@ -420,10 +432,19 @@ fn output_path(config: &Config, name: &str, unique: u128) -> PathBuf {
     config.folder.join(file)
 }
 
-fn new_writer(config: &Config, name: &str, unique: u128) -> Result<encode::Writer, String> {
-    let path = output_path(config, name, unique);
+fn output_path_part(config: &Config, name: &str, unique: u128, segment: u32) -> PathBuf {
+    let extension = if config.format.eq_ignore_ascii_case("opus-speech") {
+        "opus".to_string()
+    } else {
+        config.format.to_lowercase()
+    };
+    let file = format!("{}-{unique}-part{segment:03}.{extension}", safe_name(name));
+    config.folder.join(file)
+}
+
+fn new_writer_path(config: &Config, path: &Path) -> Result<encode::Writer, String> {
     encode::Writer::open(
-        &path,
+        path,
         &config.format.to_lowercase(),
         config.rate,
         config.channels,
@@ -1035,6 +1056,13 @@ fn run_session(
         }
         if last_levels.elapsed() >= Duration::from_millis(250) {
             let now = Instant::now();
+            shared.active_sources.store(
+                sources
+                    .iter()
+                    .filter(|s| s.started && s.handle.is_some() && s.unavailable_from.is_none())
+                    .count(),
+                Ordering::Relaxed,
+            );
             let levels = sources
                 .iter_mut()
                 .map(|source| {
@@ -1362,6 +1390,7 @@ mod tests {
             separate: true,
             mixed: false,
             skip_silence: false,
+            segment_seconds: 300,
             monitor: None,
             monitor_only: false,
         };
@@ -1425,10 +1454,12 @@ mod tests {
     #[derive(Default)]
     struct Trace {
         audio: Vec<(usize, u64, usize, f32)>,
+        pcm: Option<Vec<f32>>,
         cutoffs: Vec<u64>,
         overlaps: Vec<(String, u64, u64)>,
         gaps: Vec<(usize, u64, u64)>,
         uncertain: Vec<(usize, u64)>,
+        audio_calls_at_notice: Vec<usize>,
     }
     struct TraceTap(Arc<Mutex<Trace>>);
     impl LiveTap for TraceTap {
@@ -1439,11 +1470,13 @@ mod tests {
             self.0.lock().unwrap().cutoffs.push(first);
         }
         fn audio(&mut self, source: usize, first: u64, stereo: &[f32]) {
-            self.0
-                .lock()
-                .unwrap()
+            let mut trace = self.0.lock().unwrap();
+            trace
                 .audio
                 .push((source, first, stereo.len() / 2, stereo[0]));
+            if let Some(pcm) = &mut trace.pcm {
+                pcm.extend_from_slice(stereo);
+            }
         }
         fn gap(&mut self, source: usize, first: u64, end: u64) {
             self.0.lock().unwrap().gaps.push((source, first, end));
@@ -1456,7 +1489,10 @@ mod tests {
                 .push((id.to_string(), start, end));
         }
         fn uncertain(&mut self, source: usize, at: u64) {
-            self.0.lock().unwrap().uncertain.push((source, at));
+            let mut trace = self.0.lock().unwrap();
+            let prior_audio = trace.audio.len();
+            trace.audio_calls_at_notice.push(prior_audio);
+            trace.uncertain.push((source, at));
         }
         fn finish(&mut self, end: u64) {
             self.0.lock().unwrap().cutoffs.push(end);
@@ -1482,6 +1518,7 @@ mod tests {
             separate: true,
             mixed: false,
             skip_silence: true,
+            segment_seconds: 300,
             monitor: None,
             monitor_only: false,
         }
@@ -1722,6 +1759,104 @@ mod tests {
         assert_eq!(tail["complete"], false);
         assert!(map.contains("timing_uncertain"));
         assert!(map.contains("source_gap"));
+        std::fs::remove_dir_all(config.folder).unwrap();
+    }
+
+    #[test]
+    fn reattached_tap_inherits_only_the_fault_active_at_its_render_frame() {
+        let config = live_recording_config();
+        let mut active = Consumers {
+            closing: Vec::new(),
+            receipts: Default::default(),
+            recording: Some(Recording::open(&config, 0).unwrap()),
+            live: None,
+        };
+        let mut sources = [source("app"), source("mic")];
+        let sample_at =
+            |source: usize, frame: u64| (source as f32 * 1024.0 + frame as f32) / 2048.0;
+        for (i, src) in sources.iter_mut().enumerate() {
+            src.timing.enable(true);
+            let stereo = (0..BLOCK).flat_map(|n| [sample_at(i, n); 2]).collect();
+            add_packet(
+                src,
+                capture::Packet {
+                    frame: 0,
+                    samples: stereo,
+                },
+                0,
+            )
+            .unwrap();
+        }
+        let attach = |active: &mut Consumers, at| {
+            let trace = Arc::new(Mutex::new(Trace {
+                pcm: Some(Vec::new()),
+                ..Trace::default()
+            }));
+            active
+                .attach(
+                    Box::new(TraceTap(trace.clone())),
+                    &config,
+                    "clock-restart",
+                    at,
+                )
+                .unwrap();
+            trace
+        };
+        let first = attach(&mut active, 0);
+        sources[0]
+            .timing
+            .observe(16, capture::TimingEvent::Uncertain);
+        active.send_audio(&mut sources, 0, 64).unwrap();
+        active.stop_live(64).unwrap();
+        assert_eq!(first.lock().unwrap().uncertain, [(0, 16)]);
+        assert!(active.recording.is_some());
+
+        // The recorder drains capture packets ahead of render. The onset has been consumed;
+        // another uncertain packet is deduplicated, and the queued recovery is still FUTURE.
+        sources[0]
+            .timing
+            .observe(80, capture::TimingEvent::Uncertain);
+        sources[0].timing.observe(176, capture::TimingEvent::None);
+        active.send_audio(&mut sources, 64, 32).unwrap();
+        let second = attach(&mut active, 96);
+        active.send_audio(&mut sources, 96, 32).unwrap();
+        active.send_audio(&mut sources, 128, 16).unwrap();
+        active.stop_live(144).unwrap();
+        {
+            let t = second.lock().unwrap();
+            assert_eq!(t.cutoffs, [96, 144]);
+            assert_eq!(t.uncertain, [(0, 96)]);
+            assert_eq!(t.audio_calls_at_notice, [0]);
+            assert!(t.gaps.is_empty());
+            let chunks = [(0, 96, 32), (1, 96, 32), (0, 128, 16), (1, 128, 16)];
+            assert_eq!(
+                t.audio,
+                chunks.map(|(i, at, len)| (i, at, len, sample_at(i, at)))
+            );
+            let expected: Vec<f32> = chunks
+                .into_iter()
+                .flat_map(|(i, at, len)| {
+                    (at..at + len as u64).flat_map(move |n| [sample_at(i, n); 2])
+                })
+                .collect();
+            assert_eq!(t.pcm.as_deref(), Some(expected.as_slice()));
+        }
+
+        // A tap starting exactly at the reliable packet must not inherit the earlier fault.
+        active.send_audio(&mut sources, 144, 32).unwrap();
+        let third = attach(&mut active, 176);
+        active.send_audio(&mut sources, 176, 24).unwrap();
+        active.stop_live(200).unwrap();
+        assert!(third.lock().unwrap().uncertain.is_empty());
+        assert_eq!(
+            third.lock().unwrap().audio,
+            [
+                (0, 176, 24, sample_at(0, 176)),
+                (1, 176, 24, sample_at(1, 176))
+            ]
+        );
+        active.stop_recording(&config, 200, true).unwrap();
+        active.wait_finalizers().unwrap();
         std::fs::remove_dir_all(config.folder).unwrap();
     }
 

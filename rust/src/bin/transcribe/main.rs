@@ -1,5 +1,6 @@
 mod attribution;
 mod batch_queue;
+mod catchup;
 mod chunks;
 mod control;
 mod guided;
@@ -7,7 +8,9 @@ mod jobs;
 mod live;
 mod local_asr;
 mod local_batch;
+mod local_setup;
 mod model_pack;
+mod people_clip;
 mod review;
 mod transport;
 mod video;
@@ -26,16 +29,20 @@ Video files use native audio extraction and upload only WAV audio.
 Local transcription commands:
   control GROUP ACTION --json [--input -]  Send a noninteractive JSON request
   mcp                                   Serve local tools on redirected stdio
+  local-setup          Check, install, or import the pinned local model packs
 
 Live and queued transcription commands:
   live                 Process a confirmed live audio pipe
   recover-live         List, publish, or discard a recoverable transcript
+  archive-live INDEX   Import a finished .segments.jsonl into the local archive, without ASR
+  library-catchup      Bring earlier recordings and transcripts into the library
   refine-live          Review a finalized live transcript with optional saved audio
   batch-queue          Inspect or control submitted file batches
 
 Speaker and memory commands (use COMMAND --help for details):
   prepare-session      Create a local session manifest with guided prompts
   attribute            Analyze selected finished recordings and transcripts
+  people-clip          Play an explicitly selected local People example
   review-session       Inspect a session or apply a review decision
   export-memory        Preview or approve a local memory export
   import-memory        Apply an exported batch to a local reference importer
@@ -90,8 +97,19 @@ fn main() {
         live::run(args)
     } else if args.next_if(|arg| arg == "recover-live").is_some() {
         live::cache::recover_cli(args)
+    } else if args.next_if(|arg| arg == "archive-live").is_some() {
+        attribution::archive_cli(args)
+    } else if args
+        .next_if(|arg| arg == audio_capture::catchup::COMMAND)
+        .is_some()
+    {
+        std::process::exit(catchup::cli(args))
     } else if args.next_if(|arg| arg == "batch-queue").is_some() {
         batch_queue::run(args)
+    } else if args.next_if(|arg| arg == "local-setup").is_some() {
+        local_setup::run(args)
+    } else if args.next_if(|arg| arg == "people-clip").is_some() {
+        people_clip::run(args)
     } else if let Some(command) = args
         .peek()
         .and_then(|arg| arg.to_str())

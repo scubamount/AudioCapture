@@ -1,10 +1,11 @@
 //! Whisper's centered STFT and area-normalized Slaney mel filters for 16 kHz PCM.
+use super::SAMPLE_RATE;
 use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 use std::{f64::consts::TAU, sync::Arc};
 
 pub(super) const FRAMES: usize = 3_000;
 pub(super) const BANDS: usize = 80;
-const FFT: usize = 400;
+pub(super) const FFT: usize = 400;
 const HOP: usize = 160;
 
 pub(super) struct Features {
@@ -38,7 +39,7 @@ impl Features {
                 let (left, center, right) = (limits[0], limits[1], limits[2]);
                 (0..=FFT / 2)
                     .filter_map(|bin| {
-                        let hz = bin as f64 * 16000.0 / FFT as f64;
+                        let hz = bin as f64 * SAMPLE_RATE as f64 / FFT as f64;
                         let triangle =
                             ((hz - left) / (center - left)).min((right - hz) / (right - center));
                         (triangle > 0.0).then_some((bin, (2.0 * triangle / (right - left)) as f32))
@@ -56,6 +57,14 @@ impl Features {
     }
 
     pub(super) fn compute(&mut self, pcm: &[i16]) -> Vec<f32> {
+        self.compute_with_spectra(pcm, |_, _| {})
+    }
+
+    pub(super) fn compute_with_spectra(
+        &mut self,
+        pcm: &[i16],
+        mut observe: impl FnMut(usize, &[f32]),
+    ) -> Vec<f32> {
         // All-zero padding has log10 power -10. Skip its FFTs for partial windows.
         let mut mel = vec![-10.0_f32; BANDS * FRAMES];
         let mut spectrum = [Complex32::default(); FFT];
@@ -72,6 +81,12 @@ impl Features {
                 .process_with_scratch(&mut spectrum, &mut self.scratch);
             for (power, bin) in powers.iter_mut().zip(&spectrum) {
                 *power = bin.norm_sqr();
+            }
+            // Whisper wants a centered STFT; speech evidence must not come
+            // from its reflected start or zero-padded tail.
+            let center = frame * HOP;
+            if center >= FFT / 2 && center + FFT / 2 <= pcm.len() {
+                observe(center, &powers);
             }
             for (band, filter) in self.filters.iter().enumerate() {
                 let power: f32 = filter

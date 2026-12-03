@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 from zipfile import ZipFile
 
-from package import BINARIES, ROOT, SUPPORT_FILES
+from package import ALKOVE_NOTICES, BINARIES, ROOT, SUPPORT_FILES, check_binary_profile_path
 
 
 INVENTORY = "licenses/DEPENDENCIES.md"
@@ -22,19 +22,24 @@ def verify_payload(archive, source=ROOT):
     if INVENTORY not in names:
         raise RuntimeError("The release ZIP is missing the dependency inventory.")
     inventory = archive.read(INVENTORY).decode("utf-8")
-    notices = [line[4:] for line in inventory.splitlines() if line.startswith("  - ")]
+    notices = {line[4:] for line in inventory.splitlines() if line.startswith("  - ")}
     if not notices or any(
         not NOTICE_PATH.fullmatch(name)
         or any(part.endswith(".") for part in name.split("/"))
         for name in notices
     ):
         raise RuntimeError("The dependency inventory has an invalid notice path.")
+    if not ALKOVE_NOTICES.keys() <= notices:
+        raise RuntimeError("The dependency inventory is missing required Alkove notices.")
     expected = {f"{binary}.exe" for binary in BINARIES}
     expected.update(SUPPORT_FILES, notices, [INVENTORY])
     if set(names) != expected:
         raise RuntimeError("The release ZIP entries differ from the package allowlist.")
-    for name in SUPPORT_FILES:
-        if archive.read(name) != (source / name).read_bytes():
+    for binary in BINARIES:
+        name = f"{binary}.exe"
+        check_binary_profile_path(name, archive.read(name))
+    for name in (*SUPPORT_FILES, *ALKOVE_NOTICES):
+        if archive.read(name) != (source / ALKOVE_NOTICES.get(name, name)).read_bytes():
             raise RuntimeError(f"The packaged {name} differs from the source.")
 
 

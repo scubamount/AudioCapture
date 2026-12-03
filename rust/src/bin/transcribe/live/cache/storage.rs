@@ -11,9 +11,9 @@ use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FileDispositionInfo,
-    GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    SetFileInformationByHandle,
+    FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FileDispositionInfo, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
 };
 
 const MAX_STATE_BYTES: usize = 1_048_576;
@@ -122,9 +122,21 @@ pub(super) fn create_file(path: &Path) -> Result<File> {
 }
 
 pub(super) fn open_owned(path: &Path, write: bool) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(write)
+    open_checked(path, OpenOptions::new().read(true).write(write))
+}
+
+pub(super) fn open_draft_for_update(path: &Path) -> Result<File> {
+    open_checked(
+        path,
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ),
+    )
+}
+
+fn open_checked(path: &Path, options: &mut OpenOptions) -> Result<File> {
+    let file = options
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
@@ -181,12 +193,12 @@ pub(super) fn unlink_matching(path: &Path, expected: Option<(u32, u64)>) -> Resu
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("Cannot clean {}: {e}", path.display())),
     };
-    check_file(&file, path)?;
     if let Some(expected) = expected
         && identity(&file)? != expected
     {
         return Ok(());
     }
+    check_file(&file, path)?;
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     if unsafe {
         SetFileInformationByHandle(

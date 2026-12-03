@@ -53,12 +53,7 @@ pub fn endpoint(base: &str, allow_http: bool) -> Result<Endpoint, String> {
         }
         (host.to_string(), port)
     };
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false);
-    if !secure && !loopback && !allow_http {
+    if !secure && !is_loopback(&host) && !allow_http {
         return Err("Non-loopback HTTP requires --allow-http".into());
     }
     if prefix.split('/').any(|part| part == "." || part == "..") {
@@ -71,6 +66,11 @@ pub fn endpoint(base: &str, allow_http: bool) -> Result<Endpoint, String> {
         path,
         secure,
     })
+}
+
+pub fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Identify the effective destination, including its service path.

@@ -37,6 +37,159 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn discord_call_compacts_adjacent_words_and_repeated_gaps_without_changing_the_index() {
+    let f = Fixture::new();
+    let mut c = f.new_cache();
+    c.speech("d1", "Discord", 48000, 96000, None, "Test one.")
+        .unwrap();
+    c.request("d2", "Discord", 96000, 144000).unwrap();
+    c.speech("d2", "Discord", 96000, 144000, None, "Test two.")
+        .unwrap();
+    c.speech("m1", "Mic", 96000, 144000, None, "Copy.").unwrap();
+    c.gap("err1", "Discord", 144000, 192000, "endpoint unavailable")
+        .unwrap();
+    c.gap("err2", "Discord", 192000, 240000, "endpoint unavailable")
+        .unwrap();
+    let partial = fs::read_to_string(c.partial_path()).unwrap();
+    assert!(
+        partial.contains("00:01 Discord: Test one. Test two."),
+        "{partial}"
+    );
+    assert!(partial.contains("00:02 Mic: Copy."));
+    assert_eq!(partial.matches("endpoint unavailable").count(), 1);
+    drop(c);
+    let path = f.open().finish(240000, true).unwrap();
+    let final_text = fs::read_to_string(&path).unwrap();
+    assert!(final_text.starts_with(&partial) && final_text.contains("Incomplete coverage"));
+    let index = fs::read_to_string(path.with_extension("segments.jsonl")).unwrap();
+    assert_eq!(
+        index
+            .lines()
+            .filter(|l| l.contains("\"type\":\"gap\""))
+            .count(),
+        2
+    );
+    assert_eq!(
+        index
+            .lines()
+            .filter(|l| l.contains("\"type\":\"speech\""))
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn selected_folder_draft_grows_in_place_then_disappears_after_publication() {
+    let f = Fixture::new();
+    let mut c = f.new_cache();
+    let draft = c.partial_path();
+    assert_eq!(draft.parent(), Some(f.out.as_path()));
+    assert!(draft.to_str().unwrap().ends_with(".partial.txt"));
+    c.speech("first", "Mic", 48000, 49000, None, "first words")
+        .unwrap();
+    let first = fs::read_to_string(&draft).unwrap();
+    assert!(first.contains("first words"));
+    c.speech("second", "Mic", 49000, 50000, None, "second words")
+        .unwrap();
+    assert_eq!(c.partial_path(), draft);
+    let second = fs::read_to_string(&draft).unwrap();
+    assert!(second.starts_with(&first) && second.contains("second words"));
+    let final_path = c.finish(50000, false).unwrap();
+    assert!(!draft.exists());
+    let final_text = fs::read_to_string(final_path).unwrap();
+    assert!(final_text.starts_with(&second));
+}
+
+#[test]
+fn holding_a_readable_draft_does_not_block_stop_or_duplicate_the_final_pair() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    for read_private_copy in [false, true] {
+        let f = Fixture::new();
+        let mut cache = f.new_cache();
+        let draft = if read_private_copy {
+            cache.recovery_text_path()
+        } else {
+            cache.partial_path()
+        };
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&draft)
+            .unwrap();
+        cache
+            .speech("phrase", "Mic", 48000, 96000, None, "Test phrase.")
+            .unwrap();
+        assert!(fs::read_to_string(&draft).unwrap().contains("Test phrase."));
+        let saved = cache.finish(96000, false).unwrap();
+        assert!(saved.is_file() && saved.with_extension("segments.jsonl").is_file());
+        assert!(draft.exists());
+        drop(reader);
+        drop(cache);
+        assert_eq!(f.open().finish(96000, false).unwrap(), saved);
+        assert!(!draft.exists());
+        assert_eq!(fs::read_dir(&f.out).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn live_draft_catches_up_after_temporary_destination_loss() {
+    let f = Fixture::new();
+    let mut c = f.new_cache();
+    let draft = c.partial_path();
+    c.speech("one", "Mic", 48000, 49000, None, "one").unwrap();
+    let moved = f.base.join("unavailable");
+    fs::rename(&f.out, &moved).unwrap();
+    c.speech("two", "Mic", 49000, 50000, None, "two").unwrap();
+    assert_eq!(c.partial_path(), c.dir().join(PARTIAL));
+    assert!(
+        fs::read_to_string(c.partial_path())
+            .unwrap()
+            .contains("one two")
+    );
+    fs::rename(moved, &f.out).unwrap();
+    c.speech("three", "Mic", 50000, 51000, None, "three")
+        .unwrap();
+    assert_eq!(c.partial_path(), draft);
+    assert!(
+        fs::read_to_string(&draft)
+            .unwrap()
+            .contains("one two three")
+    );
+    c.finish(51000, false).unwrap();
+    assert!(!draft.exists());
+}
+
+#[test]
+fn replacement_at_live_draft_path_survives_writes_and_publication() {
+    let f = Fixture::new();
+    fs::create_dir(&f.out).unwrap();
+    let unrelated = f.out.join("Transcript-take.partial.txt");
+    fs::write(&unrelated, b"existing").unwrap();
+    let mut c = f.new_cache();
+    let draft = c.partial_path();
+    assert_eq!(draft.parent(), Some(f.out.as_path()));
+    assert_ne!(draft, unrelated);
+    let moved = f.base.join("moved-draft");
+    fs::rename(&draft, &moved).unwrap();
+    let initial = fs::read(&moved).unwrap();
+    fs::write(&draft, &initial).unwrap();
+    c.speech("one", "Mic", 48000, 49000, None, "committed words")
+        .unwrap();
+    assert_eq!(c.partial_path(), c.dir().join(PARTIAL));
+    let final_path = c.finish(49000, false).unwrap();
+    assert!(
+        fs::read_to_string(final_path)
+            .unwrap()
+            .contains("committed words")
+    );
+    assert_eq!(fs::read(draft).unwrap(), initial);
+    assert_eq!(fs::read(moved).unwrap(), initial);
+    assert_eq!(fs::read(unrelated).unwrap(), b"existing");
+}
+
+#[test]
 fn partial_is_readable_during_capture_and_only_committed_data_is_published() {
     let f = Fixture::new();
     let mut c = f.new_cache();
@@ -75,7 +228,7 @@ fn recovery_replays_one_durable_record_after_torn_text_and_unknown_request() {
     let save = fs::read(c.dir().join(CHECKPOINT)).unwrap();
     c.speech("first", "Mic", 48000, 49000, None, "cafÃ©")
         .unwrap();
-    let partial = c.partial_path();
+    let partial = c.dir().join(PARTIAL);
     // Simulate a crash after journaling the result, while writing its UTF-8 text.
     let bytes = fs::read(&partial).unwrap();
     fs::write(&partial, &bytes[..bytes.len() - 2]).unwrap();
@@ -118,7 +271,7 @@ fn torn_journal_tail_does_not_create_words_and_old_committed_text_is_verified() 
     drop(c);
     let c = f.open();
     assert_eq!(fs::metadata(&journal).unwrap().len(), length);
-    let partial = c.partial_path();
+    let partial = c.dir().join(PARTIAL);
     drop(c);
     let text = fs::read_to_string(&partial).unwrap().replace("one", "two");
     fs::write(partial, text).unwrap();
@@ -128,8 +281,8 @@ fn torn_journal_tail_does_not_create_words_and_old_committed_text_is_verified() 
 #[test]
 fn faults_and_collisions_leave_user_files_unchanged() {
     let f = Fixture::new();
-    let mut c = f.new_cache();
     fs::write(&f.out, "an existing file").unwrap();
+    let mut c = f.new_cache();
     c.gap("gap", "Mic", 48000, 50000, "capture overflow")
         .unwrap();
     assert!(c.finish(50000, true).is_err());
@@ -269,6 +422,8 @@ fn crash_after_publication_verifies_the_actual_files_before_cleanup() {
 fn explicit_discard_can_remove_a_corrupt_recovery_without_touching_other_files() {
     let fixture = Fixture::new();
     let cache = fixture.new_cache();
+    let draft = cache.partial_path();
+    assert!(draft.is_file());
     fs::write(cache.dir().join(CHECKPOINT), b"torn json").unwrap();
     // The live worker never spools PCM, even under this plausible filename.
     let foreign = cache.dir().join("request.wav");
@@ -279,6 +434,7 @@ fn explicit_discard_can_remove_a_corrupt_recovery_without_touching_other_files()
         .unwrap()
         .discard_owned()
         .unwrap();
+    assert!(!draft.exists());
     assert_eq!(fs::read(foreign).unwrap(), b"unrelated");
 }
 
@@ -437,4 +593,16 @@ fn durable_preview_is_utf8_bounded_and_excludes_failed_updates() {
             .is_err()
     );
     assert_eq!(c.last_preview(), Some(expected.as_str()));
+}
+
+#[test]
+fn redelivery_cannot_emit_a_preview_twice() {
+    let fixture = Fixture::new();
+    let mut c = fixture.new_cache();
+    c.speech("one", "Mic", 48000, 49000, None, "same").unwrap();
+    assert!(c.take_preview().unwrap().contains("same"));
+    c.speech("one", "Mic", 48000, 49000, None, "same").unwrap();
+    assert!(c.take_preview().is_none());
+    c.speech("two", "Mic", 49000, 50000, None, "same").unwrap();
+    assert!(c.take_preview().unwrap().contains("same"));
 }

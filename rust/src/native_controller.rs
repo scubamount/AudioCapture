@@ -1,4 +1,5 @@
 mod live;
+pub(crate) mod live_reading;
 mod local_batch;
 mod recents;
 
@@ -10,7 +11,8 @@ use std::ptr;
 
 use crate::native_live::{Options as LiveOptions, Status as LiveStatus, Worker as LiveWorker};
 use crate::native_window::*;
-use audio_capture::{capture, prefs, record, sources};
+use audio_capture::capture_policy::{Candidate, CapturePolicy, SourceIdentity, SourceState};
+use audio_capture::{archive, capture, catchup, prefs, record, sources};
 use std::time::Instant;
 use windows_sys::Win32::UI::WindowsAndMessaging::{EN_CHANGE, MB_ICONERROR, MB_OK};
 
@@ -40,11 +42,14 @@ const BM_GETCHECK: u32 = 0x00f0;
 const BM_SETCHECK: u32 = 0x00f1;
 const EM_GETFIRSTVISIBLELINE: u32 = 0x00ce;
 const EM_LINESCROLL: u32 = 0x00b6;
+const EM_GETSEL: u32 = 0x00b0;
+const EM_SETSEL: u32 = 0x00b1;
+const EM_REPLACESEL: u32 = 0x00c2;
+const EM_GETLINECOUNT: u32 = 0x00ba;
 const CBN_SELCHANGE: u16 = 1;
 const LBN_SELCHANGE: u16 = 1;
 const BN_CLICKED: u16 = 0;
-pub(crate) const TRANSCRIPTION_SETUP_NEEDED: &str =
-    "Open Transcription settings to load a config or enter an endpoint and model.";
+pub(crate) const TRANSCRIPTION_SETUP_NEEDED: &str = "Select your audio sources and start transcription. English runs on this computer unless you choose a server.";
 const SESSION_TIMER: usize = 1;
 const FORMATS: [&str; 5] = ["wav", "mp3", "opus", "flac", "opus-speech"];
 const SAMPLE_RATES: [u32; 4] = [0, 16_000, 44_100, 48_000];
@@ -79,6 +84,18 @@ fn set_levels(view: &View, value: &str) {
     let line = msg(view, LEVELS, EM_GETFIRSTVISIBLELINE, 0, 0);
     set_text(view, LEVELS, &rendered);
     msg(view, LEVELS, EM_LINESCROLL, 0, line);
+}
+fn text_selection(view: &View, id: i32) -> live_reading::Selection {
+    let mut start = 0u32;
+    let mut end = 0u32;
+    msg(
+        view,
+        id,
+        EM_GETSEL,
+        &mut start as *mut u32 as usize,
+        &mut end as *mut u32 as isize,
+    );
+    live_reading::Selection { start, end }
 }
 fn clock(seconds: u64) -> String {
     format!(
@@ -138,16 +155,20 @@ fn enabled(view: &View, id: i32, enable: bool) {
 fn accepts_command(id: i32, scope_locked: bool) -> bool {
     !scope_locked
         || [
-            START,
             PAUSE,
-            STOP,
             MARK,
             LIVE_TOGGLE,
-            STOP_BOTH,
+            LIVE_STOP,
+            RECONNECT,
+            LIVE_CONSENT,
+            LIVE_TEXT,
+            LIVE_AUDIO,
+            LIVE_SERVER,
+            LIVE_PEOPLE,
+            LIVE_DETAILS,
             LIVE_SPEAKERS,
             LIVE_CANCEL_PENDING,
-            TRANSCRIBE_FILES,
-            BATCH_MANAGE,
+            JUMP_TO_LIVE,
             LIVE_OPEN_TEXT,
             LIVE_OPEN_FOLDER,
             LIVE_BROWSE,
@@ -223,18 +244,31 @@ pub struct Controller {
     outputs: Vec<(String, String)>,
     missing: Vec<String>,
     session: Option<record::Session>,
+    // Exact inputs (including the pinned render endpoint) used to acquire this session.
+    session_config: Option<record::Config>,
     retiring: Vec<record::Session>,
     recents: recents::Recents,
     live: Option<LiveWorker>,
-    pending_config: Option<record::Config>,
+    visible_scope: Option<live::Scope>,
+    live_grant: Option<live::Scope>,
+    interval_scope: Option<live::Scope>,
+    scope_checked_at: Option<Instant>,
+    scope_details: bool,
+    scope_warning: Option<String>,
+    pending_setup: Option<library_setup::Applied>,
+    transcript_folders: live::TranscriptFolders,
     finishing: Vec<LiveWorker>,
     last_live: LiveStatus,
+    last_live_interval: Option<String>,
+    shown_transcript: Option<PathBuf>,
+    live_reading: live_reading::ReadingDisplay,
     live_note: String,
+    live_failures: Vec<(String, String)>,
     recording_started: Option<Instant>,
     recording_warning: Option<String>,
     closing: bool,
     close_errors: Vec<String>,
-    close_recovery: Option<LiveStatus>,
+    close_recovery: Option<(String, LiveStatus)>,
     timer_on: Cell<bool>,
     local_batch: local_batch::Panel,
     paused: bool,
@@ -242,10 +276,37 @@ pub struct Controller {
     discovery_warning: Option<String>,
     marker_count: u64,
     settings_load_failed: bool,
+    archive: Option<archive::Store>,
+    archive_target: Option<std::sync::Arc<crate::native_live::ArchiveTarget>>,
+    archive_window: Option<String>,
+    archive_started: Option<i64>,
+    archive_sources: Vec<(String, String)>,
+    archive_seq: i64,
+    archive_policy: Option<CapturePolicy>,
+    archive_offset_ms: i64,
+    archive_session_started: Option<i64>,
+    restart_pending: Option<String>,
+    catch_up: Option<crate::worker_launch::CatchUp>,
+    catch_up_due: bool,
+    catch_up_text_only: bool,
+    catch_up_added: u32,
+}
+
+fn archive_source_index(sources: &[(String, String)], path: &std::path::Path) -> Option<usize> {
+    if sources.len() == 1 {
+        return Some(0);
+    }
+    let file = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    sources
+        .iter()
+        .position(|(_, label)| file.starts_with(&format!("{}-", record::safe_name(label))))
 }
 
 impl Controller {
-    pub fn new() -> Self {
+    pub fn new(archive: archive::Store) -> archive::Result<Self> {
         let (settings, status, settings_load_failed) = match prefs::load() {
             Ok(value) => (value, String::new(), false),
             Err(error) => (
@@ -254,16 +315,35 @@ impl Controller {
                 true,
             ),
         };
-        Self::from_settings(settings, status, settings_load_failed)
+        Self::assemble(settings, status, settings_load_failed, Some(archive))
     }
 
-    fn from_settings(
+    #[cfg(test)]
+    pub(crate) fn for_live_reading_test() -> Self {
+        Self::assemble(prefs::Settings::default(), String::new(), false, None)
+            .expect("control-only fixture has no archive")
+    }
+
+    fn assemble(
         settings: prefs::Settings,
         status: String,
         settings_load_failed: bool,
-    ) -> Self {
+        archive: Option<archive::Store>,
+    ) -> archive::Result<Self> {
+        let archive_target = if let Some(store) = &archive
+            && let Some(path) = store.path()
+        {
+            Some(std::sync::Arc::new(crate::native_live::ArchiveTarget {
+                path: path.to_owned(),
+                id: store.library_id()?,
+            }))
+        } else {
+            None
+        };
         let missing = settings.process_names.clone();
-        Self {
+        // Earlier recordings are brought in once per launch, and again when Settings change.
+        let catch_up_due = archive_target.is_some();
+        Ok(Self {
             encoding_summary: encoding_label(&settings),
             settings,
             processes: Vec::new(),
@@ -273,13 +353,25 @@ impl Controller {
             outputs: Vec::new(),
             missing,
             session: None,
+            session_config: None,
             retiring: Vec::new(),
             recents: recents::Recents::default(),
             live: None,
-            pending_config: None,
+            visible_scope: None,
+            live_grant: None,
+            interval_scope: None,
+            scope_checked_at: None,
+            scope_details: false,
+            scope_warning: None,
+            pending_setup: None,
+            transcript_folders: Default::default(),
             finishing: Vec::new(),
             last_live: LiveStatus::default(),
+            last_live_interval: None,
+            shown_transcript: None,
+            live_reading: live_reading::ReadingDisplay::default(),
             live_note: TRANSCRIPTION_SETUP_NEEDED.into(),
+            live_failures: Vec::new(),
             recording_started: None,
             recording_warning: None,
             closing: false,
@@ -292,7 +384,21 @@ impl Controller {
             discovery_warning: None,
             marker_count: 0,
             settings_load_failed,
-        }
+            archive,
+            archive_target,
+            archive_window: None,
+            archive_started: None,
+            archive_sources: Vec::new(),
+            archive_seq: 0,
+            archive_policy: None,
+            archive_offset_ms: 0,
+            archive_session_started: None,
+            restart_pending: None,
+            catch_up: None,
+            catch_up_due,
+            catch_up_text_only: false,
+            catch_up_added: 0,
+        })
     }
 
     fn save_names(&mut self) {
@@ -422,11 +528,14 @@ impl Controller {
             0,
         );
         combo(view, CHANNEL, &["Mono", "Stereo"], 0);
+        set_checked(view, LIVE_CONSENT, false);
+        self.sync_transcript_folder(view);
         if let Ok(exe) = std::env::current_exe() {
             self.load_startup_transcription_config(view, &exe);
         }
         self.sync_full(view);
         self.initialize_recents(view);
+        self.local_batch.refresh_model(view);
         self.update_timer(view);
     }
 
@@ -586,7 +695,7 @@ impl Controller {
         }
     }
 
-    fn state_controls(&self, view: &View) {
+    fn state_controls(&mut self, view: &View) {
         let running = self.session.is_some() || self.live.is_some();
         let recording = self.recording();
         let monitoring = self.settings.monitor_only && self.session.is_some();
@@ -611,45 +720,57 @@ impl Controller {
         ] {
             enabled(view, id, !running);
         }
-        enabled(
-            view,
-            START,
-            !self.closing && (recording || monitoring || self.retiring.len() < 4),
-        );
-        set_changed(
-            view,
-            START,
-            if monitoring {
-                "Stop monitoring"
-            } else if recording {
-                "Stop recording"
-            } else {
-                "Start recording"
-            },
-        );
-        enabled(view, STOP, recording || monitoring);
-        enabled(view, PAUSE, recording || monitoring);
-        enabled(view, MARK, recording && !self.settings.monitor_only);
-        enabled(view, TRANSCRIBE_FILES, !self.closing);
-        enabled(view, BATCH_MANAGE, !self.closing);
-        enabled(view, LIVE_TOGGLE, !self.closing && !monitoring);
+        let live = self.live.is_some();
         let started = self.live.as_ref().is_some_and(|w| w.started.is_some());
-        let waiting = self.live.is_some() && !started;
+        let waiting = live && !started;
+        let capturing = recording || monitoring;
+        // The boxes say what should be running. Start adds what is ticked and not
+        // running; Stop ends what was unticked, or everything when nothing was.
+        let text = checked(view, LIVE_TEXT);
+        let audio = checked(view, LIVE_AUDIO);
+        enabled(view, LIVE_TEXT, !self.closing && !waiting);
+        enabled(view, LIVE_AUDIO, !self.closing && !waiting);
+        let can_configure = !live && !self.closing;
+        enabled(view, LIVE_PEOPLE, can_configure && text);
+        enabled(view, RECONNECT, !self.closing);
+        enabled(view, PAUSE, capturing);
+        enabled(view, MARK, recording && !self.settings.monitor_only);
+        self.enable_live_start(view);
+        let (add_text, add_audio) = (text && !live, audio && !capturing);
         set_changed(
             view,
             LIVE_TOGGLE,
-            if waiting {
-                "Cancel transcription start"
-            } else if started {
-                "Stop transcription"
-            } else {
-                "Start transcription"
+            match (add_text, add_audio) {
+                (true, true) => "Start both",
+                (false, true) if self.settings.monitor_only => "Start monitoring",
+                (false, true) => "Start recording",
+                _ => "Start transcription",
             },
         );
-        enabled(view, STOP_BOTH, recording && started);
-
-        let can_configure = self.live.is_none() && !self.closing;
+        view.set_visible(LIVE_TOGGLE, add_text || add_audio || !(live || capturing));
+        set_changed(
+            view,
+            LIVE_STOP,
+            match self.stop_plan(view) {
+                _ if waiting => "Cancel transcription start",
+                (true, true) => "Stop both",
+                (true, false) => "Stop transcription",
+                _ if monitoring => "Stop monitoring",
+                _ => "Stop recording",
+            },
+        );
+        let kept = audio
+            || self.session.is_some()
+            || !self.retiring.is_empty()
+            || !self.status.is_empty()
+            || self.discovery_warning.is_some()
+            || self.recording_warning.is_some();
+        view.set_visible(RECORDING_STATUS_LABEL, kept);
+        view.set_visible(STATUS, kept);
+        view.set_visible(LEVELS_LABEL, self.session.is_some());
+        view.set_visible(LEVELS, self.session.is_some());
         for id in [
+            LIVE_SERVER,
             LIVE_ENDPOINT,
             LIVE_MODEL,
             LIVE_KEY_ENV,
@@ -678,13 +799,18 @@ impl Controller {
             !waiting && !self.closing && audio_capture::live_wire::QUALIFIED_LIVE_SPEAKERS,
         );
         enabled(view, LIVE_CANCEL_PENDING, !self.finishing.is_empty());
+        enabled(
+            view,
+            JUMP_TO_LIVE,
+            !self.closing && self.live_reading.is_reading(),
+        );
         view.set_visible(
             LIVE_PREVIEW,
-            self.live.is_some() || !self.finishing.is_empty() || self.last_live.path.is_some(),
+            view.local_live_page()
+                || self.live.is_some()
+                || !self.finishing.is_empty()
+                || self.last_live.path.is_some(),
         );
-        let has_path = self.displayed_path().is_some();
-        enabled(view, LIVE_OPEN_TEXT, has_path);
-        enabled(view, LIVE_OPEN_FOLDER, has_path);
         set_changed(
             view,
             PAUSE,
@@ -697,7 +823,7 @@ impl Controller {
         self.encoding_enabled(view);
     }
 
-    fn show_status(&self, view: &View) {
+    fn show_status(&mut self, view: &View) {
         let status = if self.recording() || (self.settings.monitor_only && self.session.is_some()) {
             let elapsed = self
                 .recording_started
@@ -792,13 +918,21 @@ impl Controller {
                 self.missing.join(", ")
             ));
         }
+        let mut config = self.selected_config(true)?;
+        sources::validate_routes(&mut config.inputs, false, None)?;
+        Ok(config)
+    }
+
+    fn selected_config(&self, validate: bool) -> Result<record::Config, String> {
         let mut inputs = Vec::new();
         for p in self
             .processes
             .iter()
             .filter(|p| self.selected.contains_key(&p.pid))
         {
-            if sources::process_identity(p.pid).ok() != self.selected.get(&p.pid).copied() {
+            if validate
+                && sources::process_identity(p.pid).ok() != self.selected.get(&p.pid).copied()
+            {
                 return Err(format!("{} exited. Refresh and select it again.", p.name));
             }
             let same_name = self
@@ -830,7 +964,7 @@ impl Controller {
             ));
         }
         if let Some(id) = &self.settings.mic {
-            if !self.inputs.iter().any(|(key, _)| key == id) {
+            if validate && !self.inputs.iter().any(|(key, _)| key == id) {
                 return Err("The selected microphone is unavailable.".into());
             }
             inputs.push((
@@ -838,11 +972,6 @@ impl Controller {
                 capture::Input::Mic(id.clone()),
                 self.settings.mic_gain,
             ));
-        }
-        if let Some(id) = &self.settings.monitor {
-            if !self.outputs.iter().any(|(key, _)| key == id) {
-                return Err("The selected monitor output is unavailable.".into());
-            }
         }
         let config = record::Config {
             inputs,
@@ -859,10 +988,11 @@ impl Controller {
             separate: self.settings.separate,
             mixed: self.settings.mixed,
             skip_silence: self.settings.skip_silence,
+            segment_seconds: 300,
             monitor: self.settings.monitor.clone(),
             monitor_only: self.settings.monitor_only,
         };
-        if config.inputs.is_empty() {
+        if validate && config.inputs.is_empty() {
             return Err("Select a program, microphone, or system audio first.".into());
         }
         Ok(config)
@@ -872,22 +1002,506 @@ impl Controller {
         self.session.as_ref().is_some_and(|s| s.recording())
     }
 
-    fn start_recording(&mut self) -> Result<(), String> {
+    fn approved_archive_sources(&self) -> Vec<(SourceIdentity, String)> {
+        let mut approved = self
+            .processes
+            .iter()
+            .filter(|process| self.selected.contains_key(&process.pid))
+            .map(|process| {
+                (
+                    SourceIdentity::process(process.name.clone()),
+                    process.name.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if self.settings.system {
+            approved.push((SourceIdentity::system(), "System audio".into()));
+        }
+        if let Some(endpoint) = &self.settings.mic {
+            let name = self
+                .inputs
+                .iter()
+                .find(|(key, _)| key == endpoint)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| "Microphone".into());
+            approved.push((SourceIdentity::microphone(endpoint.clone()), name));
+        }
+        approved
+    }
+
+    fn rebuild_archive_policy(&mut self) {
+        let mut policy = CapturePolicy::new(self.approved_archive_sources());
+        policy.activate_all(archive::now_ms());
+        self.archive_policy = Some(policy);
+    }
+
+    fn start_recording(&mut self, config: record::Config) -> Result<(), String> {
         if self.session.is_none() && self.retiring.len() >= 4 {
             return Err("Wait for a previous recording to finish saving.".into());
         }
+        let session_started = archive::now_ms();
         if let Some(session) = &self.session {
             session.start_recording()?;
         } else {
-            self.session = Some(record::Session::start(self.config()?)?);
+            if let Some(id) = &config.monitor
+                && !self.outputs.iter().any(|(key, _)| key == id)
+            {
+                return Err("The selected monitor output is unavailable. Choose another output in Record settings.".into());
+            }
+            self.session = Some(record::Session::start(config.clone())?);
+            self.session_config = Some(config);
         }
         self.recording_started = Some(Instant::now());
+        self.archive_session_started = Some(session_started);
         self.encoding_summary = encoding_label(&self.settings);
         self.recording_warning = None;
+        if let Err(error) = self.begin_archive_window() {
+            self.report_archive_error(error);
+        }
         self.marker_count = 0;
         self.paused = false;
         self.remember_selection();
         Ok(())
+    }
+
+    fn report_archive_error(&mut self, error: archive::ArchiveError) {
+        let detail =
+            format!("Library update failed: {error}. Check the active library in Settings.");
+        self.remember_close_error(&detail);
+        self.recording_warning = Some(detail);
+    }
+
+    fn begin_archive_window(&mut self) -> archive::Result<()> {
+        if self.archive_window.is_some() {
+            return Ok(());
+        }
+        let Some(store) = self.archive.as_ref() else {
+            return Ok(());
+        };
+        let title = self.scope_summary();
+        let title = if title.is_empty() {
+            "Recording"
+        } else {
+            title.as_str()
+        };
+        let window = store.create_window("capture", title)?;
+        self.archive_window = Some(window.id.clone());
+        store.set_window_folder(&window.id, &self.settings.folder.to_string_lossy())?;
+        let mut sources = Vec::new();
+        let selected: Vec<(u32, String)> = self
+            .processes
+            .iter()
+            .filter(|process| self.selected.contains_key(&process.pid))
+            .map(|process| (process.pid, process.name.clone()))
+            .collect();
+        for (pid, name) in &selected {
+            let exe = self
+                .recent_image(*pid)
+                .map(|path| path.to_string_lossy().to_string());
+            let created = self
+                .selected
+                .get(pid)
+                .map(|value| (*value).min(i64::MAX as u64) as i64);
+            let source = store.add_source(
+                &window.id,
+                archive::SourceKind::Process,
+                name,
+                exe.as_deref(),
+                Some(*pid),
+                created,
+                None,
+            )?;
+            sources.push((source.id, name.clone()));
+        }
+        if self.settings.system {
+            let source = store.add_source(
+                &window.id,
+                archive::SourceKind::System,
+                "System audio",
+                None,
+                None,
+                None,
+                None,
+            )?;
+            sources.push((source.id, "System audio".into()));
+        }
+        if let Some(endpoint) = &self.settings.mic {
+            let name = self
+                .inputs
+                .iter()
+                .find(|(key, _)| key == endpoint)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| "Microphone".into());
+            let source = store.add_source(
+                &window.id,
+                archive::SourceKind::Microphone,
+                &name,
+                None,
+                None,
+                None,
+                Some(endpoint),
+            )?;
+            sources.push((source.id, name));
+        }
+        self.archive_started = Some(self.archive_session_started.unwrap_or_else(archive::now_ms));
+        self.archive_sources = sources;
+        self.archive_seq = 0;
+        self.archive_offset_ms = 0;
+        self.rebuild_archive_policy();
+        Ok(())
+    }
+
+    fn supervise_archive_sources(&mut self) {
+        if self.archive_policy.is_none() || self.recording_started.is_none() {
+            return;
+        }
+        let Some(started) = self.archive_started else {
+            return;
+        };
+        let now = archive::now_ms();
+        if now.saturating_sub(started) < 2_000 {
+            return;
+        }
+        let labels: Vec<&str> = self
+            .archive_sources
+            .iter()
+            .map(|(_, label)| label.as_str())
+            .collect();
+        let live = sources::processes().unwrap_or_default();
+        let mut candidates = Vec::new();
+        for process in &live {
+            if !labels
+                .iter()
+                .any(|label| process.name.eq_ignore_ascii_case(label))
+            {
+                continue;
+            }
+            let Ok(created) = sources::process_identity(process.pid) else {
+                continue;
+            };
+            candidates.push(Candidate::process(
+                process.name.clone(),
+                process.pid,
+                created.min(i64::MAX as u64) as i64,
+            ));
+        }
+        if self.settings.system {
+            candidates.push(Candidate::system());
+        }
+        if let Some(endpoint) = &self.settings.mic
+            && self.inputs.iter().any(|(key, _)| key == endpoint)
+        {
+            candidates.push(Candidate::microphone(endpoint.clone()));
+        }
+        let warning = {
+            let Some(policy) = self.archive_policy.as_mut() else {
+                return;
+            };
+            policy.tick(now, &candidates);
+            policy
+                .statuses()
+                .iter()
+                .find(|source| {
+                    matches!(
+                        &source.state,
+                        SourceState::Backoff { .. } | SourceState::NeedsReview { .. }
+                    )
+                })
+                .map(|source| format!("{}: {}", source.label, source.state.as_str()))
+        };
+        if self.recording_warning.is_none()
+            && let Some(warning) = warning
+        {
+            self.recording_warning = Some(warning);
+        }
+        if self.restart_pending.is_none()
+            && let Some(target) = self.plan_archive_restart()
+        {
+            self.begin_archive_restart(target);
+        }
+    }
+
+    fn reconnect_source(&mut self) {
+        let Some(policy) = self.archive_policy.as_ref() else {
+            self.status = "Start recording before reconnecting a source.".into();
+            return;
+        };
+        let targets: Vec<(u32, String)> = policy
+            .statuses()
+            .iter()
+            .filter(|source| {
+                matches!(
+                    source.state,
+                    SourceState::Backoff { .. } | SourceState::NeedsReview { .. }
+                )
+            })
+            .filter_map(|source| source.pid.map(|pid| (pid, source.label.clone())))
+            .collect();
+        if targets.is_empty() {
+            self.status = "No source is waiting for reconnection.".into();
+            return;
+        }
+        let old_pids: Vec<u32> = targets.iter().map(|(pid, _)| *pid).collect();
+        let live = sources::processes().unwrap_or_default();
+        let candidate = live.iter().find(|process| {
+            self.selected.contains_key(&process.pid)
+                && !old_pids.contains(&process.pid)
+                && targets
+                    .iter()
+                    .any(|(_, label)| process.name.eq_ignore_ascii_case(label))
+        });
+        let Some(process) = candidate else {
+            self.status =
+                "Select the replacement process in the list, then click Reconnect.".into();
+            return;
+        };
+        let Some((old_pid, label)) = targets
+            .iter()
+            .find(|(_, label)| process.name.eq_ignore_ascii_case(label))
+            .cloned()
+        else {
+            self.status = "No matching replacement process.".into();
+            return;
+        };
+        let created = self.selected.get(&process.pid).copied().unwrap_or_default();
+        if self.recording_started.is_some() {
+            self.begin_archive_restart((old_pid, process.pid, created, label));
+        } else {
+            self.selected.remove(&old_pid);
+            self.selected.insert(process.pid, created);
+            self.rebuild_archive_policy();
+            self.status = format!("Reconnected {label}.");
+        }
+    }
+
+    fn plan_archive_restart(&self) -> Option<(u32, u32, u64, String)> {
+        let policy = self.archive_policy.as_ref()?;
+        for source in policy.statuses() {
+            if !matches!(&source.state, SourceState::Backoff { .. }) {
+                continue;
+            }
+            let Some(old_pid) = source.pid else {
+                continue;
+            };
+            if !self.selected.contains_key(&old_pid) {
+                continue;
+            }
+            let processes = sources::processes().ok()?;
+            let mut candidates = processes.iter().filter(|process| {
+                process.name.eq_ignore_ascii_case(&source.label)
+                    && !self.selected.contains_key(&process.pid)
+            });
+            let Some(replacement) = candidates.next() else {
+                continue;
+            };
+            if candidates.next().is_some() {
+                continue;
+            }
+            let Some(created) = sources::process_identity(replacement.pid).ok() else {
+                continue;
+            };
+            return Some((old_pid, replacement.pid, created, source.label.clone()));
+        }
+        None
+    }
+
+    fn begin_archive_restart(&mut self, target: (u32, u32, u64, String)) {
+        let (old_pid, new_pid, created, label) = target;
+        // Recording may follow its approved restart policy. A transcription grant
+        // is for one process *instance*, and never follows that replacement.
+        if self.live.is_some() {
+            if let Err(error) = self.stop_live() {
+                self.live_note = error;
+                return;
+            }
+            self.live_note =
+                "A program was replaced. Review and approve its new transcription scope.".into();
+        }
+        self.selected.remove(&old_pid);
+        self.selected.insert(new_pid, created);
+        if !self.processes.iter().any(|process| process.pid == new_pid) {
+            self.processes.push(sources::Process {
+                pid: new_pid,
+                name: label.clone(),
+                title: String::new(),
+                active: true,
+            });
+        }
+        let mut library_error = None;
+        if let (Some(store), Some(window_id), Some(started)) = (
+            self.archive.as_ref(),
+            self.archive_window.clone(),
+            self.archive_started,
+        ) {
+            let offset = archive::now_ms().saturating_sub(started);
+            for (source_id, source_label) in &self.archive_sources {
+                if source_label == &label {
+                    if let Err(error) = store.set_coverage(
+                        &window_id,
+                        source_id,
+                        archive::CoverageState::SourceEnded,
+                        offset,
+                        Some("source restarted"),
+                    ) {
+                        library_error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = library_error {
+            self.report_archive_error(error);
+        }
+        if let Some(session) = &self.session {
+            let _ = session.stop_recording();
+        }
+        self.retire_if_stopped();
+        self.recording_started = None;
+        self.restart_pending = Some(label.clone());
+        self.status = format!("Source lost; restarting {label}");
+    }
+
+    fn commit_archive_recording(&mut self, path: &std::path::Path) -> archive::Result<()> {
+        let (Some(store), Some(window_id), Some(started)) = (
+            self.archive.as_ref(),
+            self.archive_window.clone(),
+            self.archive_started,
+        ) else {
+            return Ok(());
+        };
+        let mut segments = Vec::new();
+        let manifest_path = path.with_extension("segments.jsonl");
+        if let Ok(text) = std::fs::read_to_string(&manifest_path) {
+            for line in text.lines() {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                let (Some(segment_path), Some(start_frame), Some(frames)) = (
+                    value.get("path").and_then(|value| value.as_str()),
+                    value.get("start_frame").and_then(|value| value.as_u64()),
+                    value.get("frames").and_then(|value| value.as_u64()),
+                ) else {
+                    continue;
+                };
+                segments.push((segment_path.to_string(), start_frame, frames));
+            }
+        }
+        if segments.is_empty() {
+            let session_started = self.archive_session_started.unwrap_or(started);
+            let frames =
+                ((archive::now_ms() - session_started).max(0) as u64) * record::SAMPLE_RATE / 1000;
+            segments.push((path.to_string_lossy().to_string(), 0, frames));
+        }
+        let base = self.archive_seq;
+        let target = archive_source_index(&self.archive_sources, path);
+        let selected_sources: Vec<&String> = match target {
+            Some(index) => vec![&self.archive_sources[index].0],
+            None => self
+                .archive_sources
+                .iter()
+                .map(|(source_id, _)| source_id)
+                .collect(),
+        };
+        let mut first_error = None;
+        for (index, (segment_path, start_frame, frames)) in segments.iter().enumerate() {
+            let start_ms =
+                (*start_frame as i64) * 1000 / record::SAMPLE_RATE as i64 + self.archive_offset_ms;
+            let duration_ms = (*frames as i64) * 1000 / record::SAMPLE_RATE as i64;
+            let bytes = std::fs::metadata(segment_path)?.len().min(i64::MAX as u64) as i64;
+            let hash = archive::sha256_file(std::path::Path::new(segment_path))?;
+            for source_id in &selected_sources {
+                let segment = store.add_segment(archive::NewSegment {
+                    window_id: &window_id,
+                    source_id: source_id.as_str(),
+                    seq: base + index as i64,
+                    path: segment_path,
+                    start_ms,
+                    duration_ms,
+                    bytes,
+                    sha256: &hash,
+                });
+                let failed = segment.is_err();
+                if let Err(error) = segment {
+                    first_error.get_or_insert(error);
+                }
+                if let Err(error) = store.set_coverage(
+                    &window_id,
+                    source_id,
+                    if failed {
+                        archive::CoverageState::Failed
+                    } else {
+                        archive::CoverageState::Complete
+                    },
+                    0,
+                    failed.then_some("segment commit failed"),
+                ) {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        self.archive_seq += segments.len() as i64;
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn fail_archive_recording(&mut self, error: &str) -> archive::Result<()> {
+        let (Some(store), Some(window_id)) = (self.archive.as_ref(), self.archive_window.clone())
+        else {
+            return Ok(());
+        };
+        for (source_id, _) in &self.archive_sources {
+            store.set_coverage(
+                &window_id,
+                source_id,
+                archive::CoverageState::Failed,
+                0,
+                Some(error),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn finish_archive_window(&mut self) {
+        self.archive_policy = None;
+        self.archive_offset_ms = 0;
+        self.archive_session_started = None;
+        self.restart_pending = None;
+        let Some(store) = self.archive.as_ref() else {
+            return;
+        };
+        let Some(window_id) = self.archive_window.take() else {
+            return;
+        };
+        let result = (|| -> archive::Result<()> {
+            let coverage = store.coverage(&window_id)?;
+            let state = if !coverage.is_empty()
+                && coverage
+                    .iter()
+                    .all(|source| source.state == archive::CoverageState::Complete)
+            {
+                archive::WindowState::Complete
+            } else if coverage.iter().any(|source| {
+                matches!(
+                    source.state,
+                    archive::CoverageState::Complete | archive::CoverageState::Silent
+                )
+            }) {
+                archive::WindowState::Partial
+            } else {
+                archive::WindowState::Failed
+            };
+            store.close_window(&window_id, state)?;
+            store.enqueue(
+                archive::JobKind::Transcribe,
+                &format!("transcribe:{window_id}"),
+                &serde_json::json!({ "window_id": window_id }).to_string(),
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.report_archive_error(error);
+        }
+        self.archive_started = None;
+        self.archive_sources.clear();
+        self.archive_seq = 0;
     }
 
     fn scope_summary(&self) -> String {
@@ -913,8 +1527,12 @@ impl Controller {
     }
 
     fn update_timer(&self, view: &View) {
-        let needed =
-            !self.close_ready() || self.recents.needs_tick() || self.local_batch.needs_tick();
+        let needed = !self.close_ready()
+            || self.recents.needs_tick()
+            || self.local_batch.needs_tick()
+            || self.live_grant.is_some()
+            || self.catch_up.is_some()
+            || self.catch_up_due;
         if self.timer_on.get() == needed {
             return;
         }
@@ -933,27 +1551,51 @@ impl Controller {
         let locked = self.session.is_some() || self.live.is_some();
         if self.closing {
             if notification == BN_CLICKED
-                && matches!(id, LIVE_CANCEL_PENDING | LIVE_OPEN_TEXT | LIVE_OPEN_FOLDER)
+                && matches!(
+                    id,
+                    LIVE_CANCEL_PENDING | LIVE_OPEN_TEXT | LIVE_OPEN_FOLDER | LIVE_STOP
+                )
             {
                 self.live_command(view, id);
                 self.show_status(view);
             }
             return;
         }
+        if id == LIVE_OUTPUT_DIR && notification == EN_CHANGE as u16 {
+            let folder = PathBuf::from(text(view, id).trim());
+            let empty = folder.as_os_str().is_empty();
+            self.choose_transcript_folder(live::editing_local_folder(view), folder);
+            if empty {
+                self.update_live_folder_hint(view);
+            }
+            self.refresh_live_scope(view);
+            return;
+        }
+        if id == FOLDER && notification == EN_CHANGE as u16 && !locked {
+            self.settings.folder = PathBuf::from(text(view, id));
+            self.refresh_live_scope(view);
+            return;
+        }
         if notification == EN_CHANGE as u16
-            && matches!(id, LIVE_ENDPOINT | LIVE_MODEL | LIVE_KEY_ENV)
+            && matches!(
+                id,
+                LIVE_ENDPOINT | LIVE_MODEL | LIVE_KEY_ENV | LIVE_SPEAKER_CONFIG
+            )
         {
             if self.live.is_none() {
                 self.transcription_connection_changed(view);
             }
+            self.refresh_live_scope(view);
             return;
         }
         if LOCAL_PANEL.contains(&id) {
-            self.local_batch.command(view, id, notification);
+            self.local_batch
+                .command(view, id, notification, &self.transcript_folders.portable);
             self.update_timer(view);
             return;
         }
         if self.recent_command(view, id, notification) {
+            self.refresh_live_scope(view);
             self.update_timer(view);
             return;
         }
@@ -965,12 +1607,14 @@ impl Controller {
         }
         if !locked
             && ((id == MIC && notification == CBN_SELCHANGE)
-                || (id == SYSTEM && notification == BN_CLICKED))
+                || (matches!(id, MONITOR | APP_GAIN | MIC_GAIN) && notification == CBN_SELCHANGE)
+                || (matches!(id, SYSTEM | MONITOR_ONLY) && notification == BN_CLICKED))
         {
             self.read_controls(view);
         }
         if !locked && id == PROCESS_LIST && notification == LBN_SELCHANGE {
             self.update_selection(view);
+            self.refresh_live_scope(view);
             self.show_status(view);
             return;
         }
@@ -1023,6 +1667,9 @@ impl Controller {
             self.read_controls(view);
             self.refresh_recent_sources(view);
             self.update_timer(view);
+        } else if id == RECONNECT && notification == BN_CLICKED {
+            self.reconnect_source();
+            self.show_status(view);
         } else if id == BROWSE && notification == BN_CLICKED {
             if let Some(path) = rfd::FileDialog::new()
                 .set_directory(text(view, FOLDER))
@@ -1032,11 +1679,14 @@ impl Controller {
                 set_text(view, FOLDER, &self.settings.folder.to_string_lossy());
             }
         } else if id == LIVE_BROWSE && self.live.is_none() && notification == BN_CLICKED {
-            if let Some(folder) = rfd::FileDialog::new()
-                .set_directory(text(view, FOLDER))
-                .pick_folder()
-            {
+            let local = live::editing_local_folder(view);
+            let mut dialog = rfd::FileDialog::new();
+            if let Ok(folder) = self.effective_live_folder(local) {
+                dialog = dialog.set_directory(folder);
+            }
+            if let Some(folder) = dialog.pick_folder() {
                 set_text(view, LIVE_OUTPUT_DIR, &folder.to_string_lossy());
+                self.choose_transcript_folder(local, folder);
             }
         } else if matches!(id, LOAD_LIVE_CONFIG | SAVE_LIVE_CONFIG)
             && self.live.is_none()
@@ -1045,9 +1695,16 @@ impl Controller {
             self.transcription_config_command(view, id);
         } else if [
             LIVE_TOGGLE,
-            STOP_BOTH,
+            LIVE_STOP,
+            LIVE_CONSENT,
+            LIVE_PEOPLE,
+            LIVE_SERVER,
+            LIVE_DETAILS,
+            LIVE_TEXT,
+            LIVE_AUDIO,
             LIVE_SPEAKERS,
             LIVE_CANCEL_PENDING,
+            JUMP_TO_LIVE,
             LIVE_OPEN_TEXT,
             LIVE_OPEN_FOLDER,
         ]
@@ -1064,7 +1721,9 @@ impl Controller {
                 self.save_names();
                 prefs::save_preset(&name, &self.settings).map(|_| "Setup saved".to_owned())
             } else if id == LOAD {
-                prefs::load_preset(&name).map(|settings| {
+                prefs::load_preset(&name).map(|mut settings| {
+                    settings.transcript_output_folder =
+                        self.settings.transcript_output_folder.take();
                     self.settings = settings;
                     self.missing = self.settings.process_names.clone();
                     self.selected.clear();
@@ -1088,20 +1747,6 @@ impl Controller {
             self.status = result.unwrap_or_else(|e| e);
             self.sync_full(view);
             set_text(view, PRESET, &name);
-        } else if id == START && notification == BN_CLICKED {
-            if self.recording() || (self.settings.monitor_only && self.session.is_some()) {
-                self.stop_recording(view);
-                return;
-            }
-            self.read_controls(view);
-            if !self.confirm_source_selection(view) {
-                return;
-            }
-            if let Err(error) = self.start_recording() {
-                self.status = error;
-            }
-            self.update_timer(view);
-            self.state_controls(view);
         } else if id == PAUSE && notification == BN_CLICKED {
             if let Some(session) = &self.session {
                 self.paused = !self.paused;
@@ -1123,10 +1768,49 @@ impl Controller {
                     },
                 }
             }
-        } else if id == STOP && notification == BN_CLICKED {
-            self.stop_recording(view);
+        }
+        if matches!(notification, BN_CLICKED | CBN_SELCHANGE)
+            && matches!(
+                id,
+                RECONNECT
+                    | LIVE_TEXT
+                    | LIVE_AUDIO
+                    | MIC
+                    | SYSTEM
+                    | MONITOR_ONLY
+                    | MONITOR
+                    | APP_GAIN
+                    | MIC_GAIN
+                    | BROWSE
+                    | LOAD
+                    | LOAD_LIVE_CONFIG
+                    | LIVE_BROWSE
+                    | LIVE_TOGGLE
+                    | LIVE_STOP
+                    | LIVE_CONSENT
+                    | LIVE_PEOPLE
+                    | LIVE_SERVER
+                    | LIVE_DETAILS
+                    | LIVE_GATE
+                    | LIVE_TIMESTAMPS
+                    | LIVE_SPEAKERS
+            )
+        {
+            self.apply_pending_setup(view);
+            self.refresh_live_scope(view);
         }
         self.show_status(view);
+    }
+
+    pub(super) fn live_preview_scrolled(&mut self, view: &View) {
+        let first_line = msg(view, LIVE_PREVIEW, EM_GETFIRSTVISIBLELINE, 0, 0) as i32;
+        if self
+            .live_reading
+            .user_scrolled(first_line, text_selection(view, LIVE_PREVIEW))
+        {
+            self.state_controls(view);
+            self.show_status(view);
+        }
     }
 
     fn retire_if_stopped(&mut self) {
@@ -1141,6 +1825,7 @@ impl Controller {
     }
 
     fn stop_recording(&mut self, view: &View) {
+        self.restart_pending = None;
         if let Some(session) = &self.session {
             let stop = if self.settings.monitor_only {
                 session.stop_both()
@@ -1172,7 +1857,7 @@ impl Controller {
     }
 
     fn recording_completed(&mut self, result: Result<PathBuf, String>) {
-        let status = match result {
+        let status = match &result {
             Ok(path) => format!("Recording saved  |  {}", path.display()),
             Err(error) => {
                 let detail = format!("Recording failed  |  {error}");
@@ -1183,12 +1868,19 @@ impl Controller {
                 detail
             }
         };
+        let archived = match &result {
+            Ok(path) => self.commit_archive_recording(path),
+            Err(error) => self.fail_archive_recording(error),
+        };
+        if let Err(error) = archived {
+            self.report_archive_error(error);
+        }
         if !self.recording() {
             self.status = status;
         }
     }
 
-    fn session_ended(&mut self, mut session: record::Session) {
+    fn session_ended(&mut self, mut session: record::Session, current: bool) {
         let joined = session.stop();
         while let Some(result) = session.take_recording_result() {
             self.recording_completed(result);
@@ -1196,13 +1888,49 @@ impl Controller {
         if let Err(error) = joined {
             self.recording_completed(Err(error));
         }
+        if !current && (self.session.is_some() || !self.retiring.is_empty()) {
+            return;
+        }
+        if self.restart_pending.is_none()
+            && self.recording_started.is_some()
+            && self.archive_policy.is_some()
+        {
+            self.supervise_archive_sources();
+            if self.restart_pending.is_none()
+                && let Some(target) = self.plan_archive_restart()
+            {
+                self.begin_archive_restart(target);
+            }
+        }
+        if let Some(label) = self.restart_pending.take() {
+            if let Some(started) = self.archive_started {
+                self.archive_offset_ms = archive::now_ms().saturating_sub(started);
+            }
+            match self
+                .config()
+                .and_then(|config| self.start_recording(config))
+            {
+                Ok(()) => {
+                    self.rebuild_archive_policy();
+                    self.status = format!("Recording restarted  |  {label}");
+                }
+                Err(error) => {
+                    self.recording_warning = Some(format!("Restart failed: {error}"));
+                    self.finish_archive_window();
+                }
+            }
+        } else {
+            self.finish_archive_window();
+        }
     }
 
     fn take_close_error(&mut self) -> Option<String> {
         if self.close_errors.is_empty() {
             return None;
         }
-        if let Some(recovery) = self.close_recovery.take() {
+        if let Some((interval, recovery)) = self.close_recovery.take() {
+            self.live_reading.begin_interval(interval.clone());
+            self.last_live_interval = Some(interval);
             self.last_live = recovery;
             self.live_note = "Review transcript recovery".into();
         }
@@ -1213,18 +1941,122 @@ impl Controller {
         ))
     }
 
-    pub fn local_panel(&mut self, view: &View, open: bool, current: bool) {
-        self.local_batch.panel(view, open, current);
+    pub fn live_active(&self) -> bool {
+        self.live.is_some()
+    }
+
+    pub fn open_local_panel(&mut self, view: &View) {
+        if view.local_live_page() {
+            self.local_batch.controls(view);
+        } else {
+            self.local_batch.open(view);
+        }
+        self.refresh_live_controls(view);
         self.update_timer(view);
     }
 
+    pub fn refresh_live_controls(&mut self, view: &View) {
+        self.sync_transcript_folder(view);
+        self.refresh_live_scope(view);
+        self.state_controls(view);
+        self.show_live(view);
+    }
+
+    fn pause_catch_up(&mut self, view: &View) -> Result<(), String> {
+        if let Some(job) = &mut self.catch_up {
+            job.stop()
+                .map_err(|e| format!("Cannot stop the library catch-up worker: {e}"))?;
+            self.catch_up = None;
+            self.catch_up_due = !self.closing;
+            // A transaction may have committed since the last progress message.
+            view.library_changed();
+            view.show_library_status("");
+        }
+        Ok(())
+    }
+
+    /// Settings must finish stopping any old People replay before it confirms Apply.
+    pub fn stop_catch_up_for_settings(&mut self, view: &View) -> Result<(), String> {
+        self.pause_catch_up(view)?;
+        self.catch_up_text_only = true;
+        Ok(())
+    }
+
+    // Bring earlier recordings into the library while nothing is being captured.
+    fn poll_catch_up(&mut self, view: &View) {
+        let busy = self.closing || !self.capture_idle();
+        if busy {
+            if let Err(error) = self.pause_catch_up(view) {
+                view.show_library_status(&error);
+            }
+            return;
+        }
+        if let Some(job) = &mut self.catch_up {
+            let (step, exited) = job.poll();
+            if let Some(step) = step {
+                let added = step.recordings + step.transcripts + step.people;
+                if added != self.catch_up_added {
+                    self.catch_up_added = added;
+                    view.library_changed();
+                }
+                // A run that found nothing new has nothing to say.
+                let quiet = step.phase == catchup::Phase::Done && added == 0;
+                view.show_library_status(if quiet { "" } else { &step.message });
+            }
+            if exited {
+                self.catch_up = None;
+                self.catch_up_text_only = false;
+            }
+        } else if self.catch_up_due
+            && self.local_batch.people_status() != "checking"
+            && let Some(target) = &self.archive_target
+        {
+            self.catch_up_due = false;
+            self.catch_up_added = 0;
+            let people = !self.catch_up_text_only
+                && self.local_batch.people_status() == "ready"
+                && audio_capture::library::load().is_ok_and(|settings| settings.prefer_people)
+                && audio_capture::library::next_archive_path()
+                    .is_ok_and(|next| next == target.path);
+            match crate::worker_launch::CatchUp::start(target, people) {
+                Ok(job) => self.catch_up = Some(job),
+                Err(error) => view.show_library_status(&error),
+            }
+        }
+    }
+
     pub fn tick(&mut self, view: &View) {
+        let model_was_ready = self.local_batch.model_ready();
+        let people_was_ready = self.local_batch.people_status();
         self.local_batch.poll(view);
+        self.poll_catch_up(view);
         if self.closing && (self.session.is_some() || self.live.is_some()) {
             self.stop_both();
         }
+        self.supervise_archive_sources();
         let sources_changed = self.poll_recent_sources(view);
-        if self.close_ready() && !self.closing && !sources_changed {
+        let live_model_changed = self.local_batch.model_ready() != model_was_ready
+            || self.local_batch.people_status() != people_was_ready;
+        if self.archive_target.is_some()
+            && !matches!(people_was_ready, "checking" | "ready")
+            && self.local_batch.people_status() == "ready"
+        {
+            // Voice models that were just installed let earlier recordings fill People.
+            self.catch_up_due = true;
+        }
+        let check_grant = self.live_grant.is_some()
+            && self
+                .scope_checked_at
+                .is_none_or(|at| at.elapsed().as_secs() >= 1);
+        if sources_changed || live_model_changed || check_grant {
+            self.refresh_live_scope(view);
+        }
+        if self.close_ready()
+            && !self.closing
+            && !sources_changed
+            && !live_model_changed
+            && !check_grant
+        {
             self.update_timer(view);
             return;
         }
@@ -1232,14 +2064,14 @@ impl Controller {
         while index < self.retiring.len() {
             if self.retiring[index].is_finished() {
                 let ended = self.retiring.remove(index);
-                self.session_ended(ended);
+                self.session_ended(ended, false);
             } else {
                 index += 1;
             }
         }
         if self.session.as_ref().is_some_and(|s| s.is_finished()) {
             if let Some(ended) = self.session.take() {
-                self.session_ended(ended);
+                self.session_ended(ended, true);
             }
             self.paused = false;
             self.recording_started = None;
@@ -1252,6 +2084,9 @@ impl Controller {
             }
         }
         self.poll_live(view);
+        if self.apply_pending_setup(view) || self.activity_scope_changed() {
+            self.refresh_live_scope(view);
+        }
         if let Some(session) = &self.session {
             set_levels(view, &session.levels());
             if let Some(result) = session.take_recording_result() {
@@ -1273,15 +2108,19 @@ impl Controller {
         }
     }
 
-    pub fn close_ready(&self) -> bool {
+    fn capture_idle(&self) -> bool {
         self.session.is_none()
             && self.live.is_none()
             && self.finishing.is_empty()
             && self.retiring.is_empty()
-            && !self.local_batch.approving()
+    }
+
+    pub fn close_ready(&self) -> bool {
+        self.capture_idle() && !self.local_batch.approving()
     }
 
     pub fn shutdown(&mut self, view: &View) -> Result<(), String> {
+        self.drain_library_setup(view);
         let mut errors = Vec::new();
         if !self.close_ready() {
             if !self.closing {
@@ -1300,6 +2139,7 @@ impl Controller {
             self.show_status(view);
             return Err(error);
         }
+        self.apply_pending_setup(view);
         self.read_controls(view);
         self.save_names();
         if !self.settings_load_failed {
@@ -1324,13 +2164,80 @@ impl Controller {
 mod tests {
     use super::*;
 
+    fn running_catch_up(app: &mut Controller) -> std::os::windows::io::OwnedHandle {
+        use std::os::windows::io::AsHandle;
+        use std::process::{Command, Stdio};
+        // The child stays alive until it receives a line or its owner actually terminates it.
+        let child = Command::new("cmd.exe")
+            .args(["/d", "/q", "/c", "set /p hold="])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let handle = child.as_handle().try_clone_to_owned().unwrap();
+        app.catch_up = Some(crate::worker_launch::CatchUp::from_test_child(child));
+        handle
+    }
+
+    fn assert_stopped(handle: &std::os::windows::io::OwnedHandle) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+        };
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) },
+            WAIT_OBJECT_0
+        );
+    }
+
+    #[test]
+    fn settings_revocation_reaps_the_old_worker_before_returning() {
+        let mut app = Controller::for_live_reading_test();
+        let handle = running_catch_up(&mut app);
+        app.stop_catch_up_for_settings(&View::headless()).unwrap();
+        assert_stopped(&handle);
+        assert!(app.catch_up.is_none() && app.catch_up_due && app.catch_up_text_only);
+    }
+
+    #[test]
+    fn recording_uses_the_verified_config_and_blocks_catch_up_until_its_result_is_collected() {
+        let mut app = Controller::for_live_reading_test();
+        let mut config = app.selected_config(false).unwrap();
+        let endpoint = "fixture:unavailable-render-endpoint";
+        // No real output or input: the writer cannot use an executable as a directory
+        // and this synthetic endpoint cannot acquire a playback device.
+        config.folder = std::env::current_exe().unwrap();
+        config.inputs = vec![(
+            "System audio".into(),
+            capture::Input::SystemEndpoint(endpoint.into()),
+            1.0,
+        )];
+        config.monitor = None;
+        config.monitor_only = false;
+        config.separate = true;
+        app.start_recording(config).unwrap();
+        assert!(matches!(&app.session_config.as_ref().unwrap().inputs[0].1,
+            capture::Input::SystemEndpoint(id) if id == endpoint));
+        let session = app.session.take().unwrap();
+        app.retiring.push(session);
+        let handle = running_catch_up(&mut app);
+        let view = View::headless();
+        app.poll_catch_up(&view);
+        assert_stopped(&handle);
+        assert!(app.catch_up.is_none() && app.catch_up_due);
+        let session = app.retiring.pop().unwrap();
+        app.session_ended(session, false);
+        assert!(app.capture_idle());
+    }
+
     #[test]
     fn close_reports_failed_publication_once_and_restores_the_recovery_path() {
-        let mut app = Controller::from_settings(prefs::Settings::default(), String::new(), false);
+        let mut app = Controller::for_live_reading_test();
         app.closing = true;
         app.recording_completed(Err("first.wav: disk full".into()));
         let partial = PathBuf::from("first.partial.txt");
         app.transcript_completed(
+            "first".into(),
             LiveStatus {
                 path: Some(partial.clone()),
                 ..Default::default()
@@ -1339,6 +2246,7 @@ mod tests {
         );
         app.recording_completed(Ok(PathBuf::from("second.wav")));
         app.transcript_completed(
+            "second".into(),
             LiveStatus {
                 state: "complete".into(),
                 path: Some("second.txt".into()),
@@ -1352,7 +2260,8 @@ mod tests {
         assert!(error.contains("first.wav: disk full"));
         assert!(error.contains("Output folder is unavailable"));
         assert!(error.contains("first.partial.txt"));
-        assert_eq!(app.displayed_path(), Some(partial));
+        assert_eq!(app.last_live.path, Some(partial));
+        assert_eq!(app.live_reading.interval(), Some("first"));
         assert!(!app.closing);
         assert!(app.close_ready());
         assert!(
@@ -1362,15 +2271,11 @@ mod tests {
     }
 
     #[test]
-    fn completed_file_and_live_controls_are_available_during_recording() {
-        assert!(accepts_command(TRANSCRIBE_FILES, false));
-        assert!(accepts_command(TRANSCRIBE_FILES, true));
-        assert!(accepts_command(LIVE_TOGGLE, true));
-        assert!(accepts_command(STOP_BOTH, true));
-        assert!(accepts_command(LOAD_LIVE_CONFIG, true));
-        assert!(accepts_command(SAVE_LIVE_CONFIG, true));
+    fn activity_controls_stay_available_while_sources_are_locked() {
+        assert!(accepts_command(PROCESS_LIST, false));
         assert!(!accepts_command(PROCESS_LIST, true));
-        for id in [PAUSE, STOP, MARK] {
+        assert!(!accepts_command(FOLDER, true));
+        for id in [LIVE_TOGGLE, LIVE_STOP, LIVE_TEXT, LIVE_AUDIO, PAUSE, MARK] {
             assert!(accepts_command(id, true));
         }
     }
@@ -1464,5 +2369,183 @@ mod tests {
         });
         assert!(selected.is_empty());
         assert_eq!(expired, vec!["app.exe (PID 10)"]);
+    }
+
+    #[test]
+    #[ignore = "requires a Windows audio device and the ac_source example"]
+    fn live_process_restart_keeps_window_clock() {
+        use std::process::Command;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let test_exe = std::env::current_exe().expect("test executable");
+        let release = test_exe
+            .parent()
+            .and_then(|deps| deps.parent())
+            .expect("target/release");
+        let source_exe = release.join("examples").join("ac_source.exe");
+        assert!(source_exe.is_file(), "missing {}", source_exe.display());
+
+        let root = std::env::temp_dir().join(format!("ac-restart-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("test folder");
+        let test_archive = root.join("archive.db");
+
+        let mut settings = prefs::Settings::historical_defaults();
+        settings.folder = root.join("out");
+        settings.system = false;
+        let mut app = Controller::assemble(
+            settings,
+            String::new(),
+            false,
+            Some(archive::Store::open(&test_archive).expect("fixture archive")),
+        )
+        .expect("fixture archive identity");
+        let view = View::headless();
+
+        let mut child = Command::new(&source_exe).spawn().expect("source");
+        thread::sleep(Duration::from_secs(2));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (pid, created) = loop {
+            if let Some(process) =
+                sources::processes()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|process| {
+                        process.name.eq_ignore_ascii_case("ac_source.exe") && process.active
+                    })
+            {
+                if let Ok(created) = sources::process_identity(process.pid) {
+                    break (process.pid, created);
+                }
+            }
+            assert!(Instant::now() < deadline, "source did not appear");
+            thread::sleep(Duration::from_millis(200));
+        };
+        app.processes = vec![sources::Process {
+            pid,
+            name: "ac_source.exe".into(),
+            title: String::new(),
+            active: true,
+        }];
+        app.selected.insert(pid, created);
+        app.start_recording(app.config().unwrap())
+            .expect("start recording");
+        assert!(app.recording(), "recorder did not start: {}", app.status);
+        thread::sleep(Duration::from_secs(3));
+
+        child.kill().expect("kill first source");
+        let _ = child.wait();
+        let mut replacement = Command::new(&source_exe).spawn().expect("replacement");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if sources::processes()
+                .unwrap_or_default()
+                .into_iter()
+                .any(|process| {
+                    process.pid != pid && process.name.eq_ignore_ascii_case("ac_source.exe")
+                })
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "replacement did not appear");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            app.supervise_archive_sources();
+            let mut index = 0;
+            while index < app.retiring.len() {
+                if app.retiring[index].is_finished() {
+                    let ended = app.retiring.remove(index);
+                    app.session_ended(ended, false);
+                } else {
+                    index += 1;
+                }
+            }
+            if app
+                .session
+                .as_ref()
+                .is_some_and(|session| session.is_finished())
+            {
+                let ended = app.session.take().expect("finished session");
+                app.session_ended(ended, true);
+            }
+            if app.archive_offset_ms > 0 && app.session.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            app.archive_offset_ms > 0,
+            "restart was not scheduled: {}",
+            app.status
+        );
+
+        let window = app.archive_window.clone().expect("archive window");
+        app.stop_recording(&view);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline && !app.close_ready() {
+            app.tick(&view);
+            thread::sleep(Duration::from_millis(200));
+        }
+        let _ = replacement.kill();
+        let _ = replacement.wait();
+
+        eprintln!(
+            "archive={} path={:?} window={:?} status={}",
+            app.archive.is_some(),
+            test_archive,
+            app.archive_window,
+            app.status
+        );
+        let segments = app
+            .archive
+            .as_ref()
+            .expect("archive")
+            .list_segments(&window)
+            .expect("segments");
+        assert!(
+            segments.len() >= 2,
+            "expected two segments, got {}",
+            segments.len()
+        );
+        assert_eq!(segments[0].start_ms, 0);
+        assert!(segments[1].start_ms > 0, "second segment reset the clock");
+        let first_end = segments[0].start_ms + segments[0].duration_ms;
+        assert!(
+            segments[1].start_ms + 250 >= first_end,
+            "segments overlap: first ends at {first_end}, second starts at {}",
+            segments[1].start_ms
+        );
+    }
+
+    #[test]
+    fn archive_source_index_matches_separate_outputs() {
+        let sources = vec![
+            ("s1".to_string(), "Microsoft Teams".to_string()),
+            ("s2".to_string(), "System audio".to_string()),
+        ];
+        assert_eq!(
+            archive_source_index(
+                &sources,
+                std::path::Path::new("C:\\out\\Microsoft Teams-1-42.wav")
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            archive_source_index(
+                &sources,
+                std::path::Path::new("C:\\out\\System audio-2-42.wav")
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            archive_source_index(&sources, std::path::Path::new("C:\\out\\Combined-42.wav")),
+            None
+        );
+        assert_eq!(
+            archive_source_index(&sources[..1], std::path::Path::new("anything.wav")),
+            Some(0)
+        );
     }
 }

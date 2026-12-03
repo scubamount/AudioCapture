@@ -1,7 +1,6 @@
 """Measure native Windows command acknowledgement during a stalled live request."""
 
 import argparse
-from array import array
 from contextlib import ExitStack, contextmanager
 import ctypes as c
 from ctypes import wintypes as w
@@ -12,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -24,9 +24,17 @@ import wave
 from test_live_worker import Harness, MockASR, wav_bytes
 
 
-START, PAUSE, STOP_BOTH, LIVE = 134, 135, 146, 145
+LIVE, PAUSE, RECORDING_STATUS = 145, 135, 137
 LIVE_STATUS, ENDPOINT, MODEL, LIVE_OUTPUT = 147, 149, 150, 158
 PROCESS_LIST, SELECT_PROGRAMS, SOURCE_SUMMARY = 107, 171, 166
+RECORDING_OPTIONS, TRANSCRIPT_OPTIONS = 173, 174
+LIVE_AUDIO_MODE, SAVED_FILE_MODE = 226, 231
+LIVE_CONSENT, LIVE_SCOPE, LIVE_PEOPLE, LIVE_DETAILS, LIBRARY_SETUP, LIVE_SERVER = range(240, 246)
+LIVE_TEXT, LIVE_AUDIO, LIVE_STOP = 246, 247, 248
+NAVIGATION = dict(Transcribe=260, Recordings=261, Search=262, People=263, Topics=264,
+                  Settings=LIBRARY_SETUP)
+BM_GETCHECK, BM_CLICK = 0x00F0, 0x00F5
+WS_TABSTOP, BS_AUTOCHECKBOX = 0x00010000, 3
 WM_COMMAND, WM_CLOSE = 0x111, 0x10
 WM_GETTEXT, WM_SETTEXT = 0xD, 0xC
 LB_GETCOUNT, LB_GETTEXT, LB_SETSEL = 0x18B, 0x189, 0x185
@@ -126,6 +134,7 @@ class Native:
             limit = JobLimit(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             self.checked(self.kernel.SetInformationJobObject(job, 9, c.byref(limit), c.sizeof(limit)))
             startup = Startup(cb=c.sizeof(Startup), desktop=desktop)
+
             command = c.create_unicode_buffer(subprocess.list2cmdline(
                 [str(executable), *map(str, args)]
             ))
@@ -146,6 +155,8 @@ class Native:
             yield info
         finally:
             self.kernel.CloseHandle(job)
+            if info.process:
+                self.kernel.WaitForSingleObject(info.process, 3000)
             for handle in (info.thread, info.process):
                 if handle:
                     self.kernel.CloseHandle(handle)
@@ -194,6 +205,9 @@ class Native:
         assert self.user.IsWindowVisible(button) and self.user.IsWindowEnabled(button), ident
         self.post(window, WM_COMMAND, ident, button)
 
+    def navigate(self, app, label):
+        self.send(app, WM_COMMAND, NAVIGATION[label], 0)
+
 
 def until(label, test, seconds=15, poll=0.02):
     deadline = monotonic() + seconds
@@ -205,59 +219,71 @@ def until(label, test, seconds=15, poll=0.02):
     raise TimeoutError(f"Timed out waiting for {label}")
 
 
-def make_tone(path, frequency):
-    sample_rate = 48000
-    frames = array("h", (
-        int(4500 * math.sin(math.tau * frequency * i / sample_rate))
-        for i in range(sample_rate)
-    ))
-    with wave.open(str(path), "wb") as audio:
-        audio.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
-        audio.writeframes(frames.tobytes() * 45)
+def private_package(folder, exe, companion=None, *, whisper=False):
+    """Stage only known binaries/model files. Never read a portable operator config."""
+    folder.mkdir()
+    def stage(src, dst):
+        try:
+            dst.hardlink_to(src)
+        except OSError:  # Scratch and the candidate may reside on different volumes.
+            shutil.copyfile(src, dst)
+    stage(exe, folder / 'audio-capture.exe')
+    stage(companion or exe.with_name('transcribe.exe'), folder / 'transcribe.exe')
+    if whisper:
+        from test_local_mp4 import REVISION
+        revision = Path('models', 'whisper-base.en', REVISION)
+        (folder / revision).mkdir(parents=True)
+        for name in ('config.json', 'tokenizer.json', 'model.safetensors'):
+            stage(exe.parent / revision / name, folder / revision / name)
+    return folder / 'audio-capture.exe'
 
 
-@contextmanager
-def play_tone(path):
-    make_tone(path, 700 if path.stem.endswith("one") else 1300)
-    player = subprocess.Popen([sys.executable, "-B", __file__, "--play-tone", path],
-                              creationflags=subprocess.CREATE_NO_WINDOW)
-    try:
-        yield player
-    finally:
-        if player.poll() is None:
-            player.kill()
-        player.wait(timeout=5)
+def set_checkbox(api, control, value):
+    """Use the native control: BM_SETCHECK alone does not notify the application."""
+    assert api.shown(control) and api.user.IsWindowEnabled(control)
+    kind = c.create_unicode_buffer(32)
+    api.checked(api.user.GetClassNameW(control, kind, len(kind)))
+    assert kind.value.casefold() == 'button', kind.value
+    assert api.user.GetWindowLongPtrW(control, -16) & 0xF == BS_AUTOCHECKBOX
+    if api.send(control, BM_GETCHECK) != int(value):
+        api.send(control, BM_CLICK)
+    assert api.send(control, BM_GETCHECK) == int(value)
 
 
-def select_sources(api, app, pids):
-    api.button(app, SELECT_PROGRAMS)
+def approve_live(api, app):
+    consent, start = api.control(app, LIVE_CONSENT), api.control(app, LIVE)
+    assert api.shown(consent) and api.shown(start)
+    assert api.send(consent, BM_GETCHECK) == 0 and not api.user.IsWindowEnabled(start)
+    assert api.read_text(consent).strip() and api.user.GetWindowLongPtrW(consent, -16) & WS_TABSTOP
+    until("reviewed scope ready", lambda: api.user.IsWindowEnabled(consent))
+    set_checkbox(api, consent, True)
+    until("Start enabled for this grant", lambda: api.user.IsWindowEnabled(start))
+
+
+def select_sources(api, app, pids, program=None):
+    """Select only this harness's inert processes; never enumerate/read other rows."""
+    name = (program or Path(sys.executable)).name
     listing = api.control(app, PROCESS_LIST)
-    until("program picker", lambda: api.user.IsWindowVisible(listing))
-
-    def active_sources():
-        active = {}
-        for index in range(api.send(listing, LB_GETCOUNT)):
-            text = c.create_unicode_buffer(32768)
-            api.send(listing, LB_GETTEXT, index, c.addressof(text))
-            match = re.search(r"\bPID (\d+)\b", text.value)
-            if match and int(match[1]) in pids:
-                active[int(match[1])] = index
-        return active if len(active) == len(pids) else None
-
-    active = until("generated playback processes in the list", active_sources)
+    if not api.shown(listing):
+        api.button(app, SELECT_PROGRAMS)
+    until("program picker", lambda: api.shown(listing))
+    set_checkbox(api, api.control(app, 109), False)  # Include programs without audio.
+    prefixes = [c.create_unicode_buffer(f"{name}  |  PID {pid}  |") for pid in pids]
+    def selected_indices():
+        found = [api.send(listing, 0x18F, -1, c.addressof(p)) for p in prefixes]  # LB_FINDSTRING
+        return found if min(found) >= 0 else None
+    indexes = selected_indices()
+    if indexes is None:  # A fixture process can be born after the recorder's initial enumeration.
+        api.post(api.control(app, 108), BM_CLICK)
+        indexes = until("refreshed list contains the test PIDs", selected_indices)
     api.send(listing, LB_SETSEL, 0, -1)
-    for index in active.values():
+    for index in indexes:
         assert api.send(listing, LB_SETSEL, 1, index) == 0
-    api.post(app, WM_COMMAND, PROCESS_LIST | (1 << 16), listing)  # LBN_SELCHANGE
-    summary = api.control(app, SOURCE_SUMMARY)
-
-    def selected_scope():
-        text = api.read_text(summary)
-        return text if all(f"PID {pid}" in text for pid in pids) else None
-
-    result = until("the selected test PIDs", selected_scope)
-    assert result.count("PID ") == len(pids), result
+    api.send(app, WM_COMMAND, PROCESS_LIST | (1 << 16), listing)
+    scope = api.read_text(api.control(app, SOURCE_SUMMARY))
+    assert set(scope.split(" · ")) == {f"{name} (PID {pid})" for pid in pids}, scope
     api.button(app, SELECT_PROGRAMS)
+    return scope
 
 
 def p95(samples):
@@ -277,10 +303,11 @@ def admission_snapshot(profile):
 
 
 def acknowledge_pause(api, app, stall, batch, endpoint):
-    assert api.read_text(api.control(app, LIVE)) == "Stop transcription"
-    assert api.read_text(api.control(app, START)) == "Stop recording"
+    assert not api.shown(api.control(app, LIVE))
+    assert api.read_text(api.control(app, LIVE_STOP)) == "Stop both"
+    assert api.shown(api.control(app, RECORDING_STATUS))
     pause = api.control(app, PAUSE)
-    assert api.user.IsWindowVisible(pause) and api.user.IsWindowEnabled(pause)
+    assert api.shown(pause) and api.user.IsWindowEnabled(pause)
     origin = perf_counter_ns()
     samples, timestamps, reads, polls = [], [], [], []
     for index in range(POLLS):
@@ -329,10 +356,16 @@ def acknowledge_pause(api, app, stall, batch, endpoint):
 
 
 def run(recorder, root):
+    from test_archive_ui import ArchiveDesktop
+    from test_local_mp4 import create_profile
+
     worker = recorder.with_name("transcribe.exe")
     assert worker.is_file(), "Keep the recorder and worker together"
     harness = Harness(worker, root)
-    harness.env.pop("AUDIOCAPTURE_GUI_PID", None)
+    _, harness.env = create_profile(root / "profile")
+    harness.local = Path(harness.env["LOCALAPPDATA"])
+    recorder = private_package(root / "private package", recorder)
+    harness.worker = recorder.with_name("transcribe.exe")
     recordings, transcript, batch_output = [root / name for name in (
         "Recordings", "Live transcripts", "Batch output",
     )]
@@ -357,30 +390,47 @@ def run(recorder, root):
                 raise TimeoutError("Fixture did not release the stalled request")
         return {"text": "Generated acknowledgement fixture."}
 
-    api = Native()
+    api = ArchiveDesktop()
     with ExitStack() as resources:
         endpoint = resources.enter_context(MockASR(response=respond))
         resources.callback(release.set)
         name, desk = resources.enter_context(api.desktop())
-        players = [
-            resources.enter_context(play_tone(root / f"tone-{suffix}.wav"))
-            for suffix in ("one", "two")
-        ]
-        pids = [player.pid for player in players]
+        # The recording clock pads missing program packets with silence. Ungated
+        # endpoint ASR receives those samples; nothing is played on any output.
+        sources = [resources.enter_context(api.process(
+            Path(sys.executable), name, harness.env, root,
+            ("-I", "-B", "-c", "import threading; threading.Event().wait()"),
+        )) for _ in range(2)]
+        pids = [source.pid for source in sources]
         process = resources.enter_context(api.process(recorder, name, harness.env, root))
         app = until("recorder window", lambda: api.window(desk, process.pid, "Audio Capture"))
+        api.navigate(app, "Transcribe")
         select_sources(api, app, pids)
+        api.button(app, TRANSCRIPT_OPTIONS)
+        assert api.send(api.control(app, LIVE_SERVER), BM_GETCHECK) == 0
+        set_checkbox(api, api.control(app, LIVE_SERVER), True)
         api.set_text(api.control(app, ENDPOINT), endpoint.url)
         api.set_text(api.control(app, MODEL), "live-ack-fixture")
         api.set_text(api.control(app, LIVE_OUTPUT), transcript)
-        api.button(app, START)
-        until("recording", lambda: api.read_text(api.control(app, START)) == "Stop recording")
+        assert endpoint.url in api.read_text(api.control(app, LIVE_SCOPE))
+        set_checkbox(api, api.control(app, LIVE_TEXT), False)
+        set_checkbox(api, api.control(app, LIVE_AUDIO), True)
+        assert api.read_text(api.control(app, LIVE)) == "Start recording"
+        approve_live(api, app)
+        assert not endpoint.requests
         api.button(app, LIVE)
-        consent = until("the live consent dialog", lambda: api.window(
-            desk, process.pid, "Confirm live transcription",
-        ))
-        api.button(consent, 6)
-        until("live transcription", lambda: api.read_text(api.control(app, LIVE)) == "Stop transcription")
+        until("recording", lambda: api.shown(api.control(app, LIVE_STOP))
+              and api.read_text(api.control(app, LIVE_STOP)) == "Stop recording")
+        assert not endpoint.requests
+        set_checkbox(api, api.control(app, LIVE_TEXT), True)
+        assert api.read_text(api.control(app, LIVE)) == "Start transcription"
+        assert endpoint.url in api.read_text(api.control(app, LIVE_SCOPE))
+        approve_live(api, app)
+        assert not endpoint.requests
+        api.button(app, LIVE)
+        until("live transcription and recording", lambda: (
+            api.read_text(api.control(app, LIVE_STOP)) == "Stop both"))
+        api.one_frame(desk, process.pid, app)
         assert held.wait(8), api.read_text(api.control(app, LIVE_STATUS))
         hold_start = perf_counter_ns()
         answers = f"{endpoint.url}\nbatch-ack-fixture\n\n{batch_output}\nn\nn\nn\ny\n"
@@ -395,7 +445,7 @@ def run(recorder, root):
                 admission_snapshot(harness.local) == expected_admission
             ))
             assert not list(batch_output.glob("*.txt"))
-            assert all(player.poll() is None for player in players)
+            assert all(api.kernel.WaitForSingleObject(source.process, 0) == 258 for source in sources)
             # Exercise the command path after the request has already stalled for a second.
             sleep(max(0, 1 - (perf_counter_ns() - hold_start) / 1e9))
             outcome = acknowledge_pause(api, app, held, batch.proc, endpoint)
@@ -404,7 +454,7 @@ def run(recorder, root):
             outcome["stall_confirmed_ms"] = (perf_counter_ns() - hold_start) / 1e6
             outcome["batch_status_during_measurement"] = status.strip()
             outcome["scheduler_grants_during_measurement"] = expected_admission
-            api.button(app, STOP_BOTH)
+            api.button(app, LIVE_STOP)
             release.set()
             batch.done()
             assert any(request.model == "batch-ack-fixture" for request in endpoint.requests)
@@ -427,13 +477,13 @@ def run(recorder, root):
             ]
         assert ranges and all(entry["end"] > entry["start"] for entry in ranges)
         outcome["recording_pause_ranges"] = len(ranges)
-    assert all(player.returncode is not None for player in players)
     outcome["recorder_sha256"] = hashlib.file_digest(recorder.open("rb"), "sha256").hexdigest()
     outcome["worker_sha256"] = hashlib.file_digest(worker.open("rb"), "sha256").hexdigest()
     outcome["native_input"] = "Asynchronous Win32 WM_COMMAND with BN_CLICKED and the pause button HWND"
     outcome["observer"] = "Cross-thread synchronous WM_GETTEXT with 1 ms requested polling sleep"
     outcome["desktop"] = "Private Win32 desktop object and isolated LOCALAPPDATA"
-    outcome["selected_generated_sources"] = len(players)
+    outcome["selected_silent_sources"] = len(sources)
+    outcome["audio_played"] = False
     outcome["windows_version"] = platform.version()
     outcome["logical_processors"] = os.cpu_count()
     outcome["threshold_p95_ms"] = 100
@@ -445,17 +495,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recorder", nargs="?", type=Path, help="Extracted audio-capture.exe")
     parser.add_argument("--output", type=Path, help="Directory to keep the receipt and generated files")
-    parser.add_argument("--play-tone", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if sys.platform != "win32":
         parser.error("This benchmark requires Windows")
-    if args.play_tone:
-        play = c.WinDLL("winmm").PlaySoundW
-        play.argtypes = (w.LPCWSTR, w.HANDLE, w.DWORD)
-        play.restype = w.BOOL
-        if not play(str(args.play_tone), None, 0x00020002):
-            raise SystemExit("Windows could not play the generated WAV")
-        return
     if not args.recorder:
         parser.error("Supply the path to audio-capture.exe")
     root = Path(tempfile.mkdtemp(prefix="audio-capture-ui-latency-", dir=args.output))

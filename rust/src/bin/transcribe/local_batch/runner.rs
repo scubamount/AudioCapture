@@ -1,6 +1,11 @@
 //! Run approved local jobs with bounded PCM and durable, source-timed results.
 
-use super::super::{jobs::digest, local_asr::LocalRecognizer, model_pack, video::PcmReader};
+use super::super::{
+    jobs::digest,
+    local_asr::{LocalRecognizer, WindowKind},
+    model_pack,
+    video::PcmReader,
+};
 use super::storage::{
     DirIdentity, dir_identity, hold_dir, id, lock, open_input, publish, read, root, try_lock,
     valid_id, write,
@@ -141,7 +146,7 @@ fn execute(state: &Path, dir: &Path, job: &Job, progress: &mut Progress) -> Resu
     if job.scope.model_revision != model_pack::REVISION {
         return Err("The approved model revision changed. Preview the file again.".into());
     }
-    let mut decoder = PcmReader::open(&input)?;
+    let (mut decoder, extraction) = PcmReader::open_local(&input)?;
     if cancelled(dir) {
         return set_cancelled(dir, progress);
     }
@@ -166,7 +171,7 @@ fn execute(state: &Path, dir: &Path, job: &Job, progress: &mut Progress) -> Resu
         if cancelled(dir) {
             return set_cancelled(dir, progress);
         }
-        let relative = recognizer.recognize(samples)?;
+        let relative = recognizer.recognize(samples, WindowKind::SavedFile)?;
         let offset_ms = ms(progress.processed_frames);
         let window_ms = ms(samples.len() as u64);
         let mut segments = relative
@@ -212,7 +217,7 @@ fn execute(state: &Path, dir: &Path, job: &Job, progress: &mut Progress) -> Resu
         created_text: false,
         created_json: false,
     };
-    render(job, dir, &mut cleanup, progress)?;
+    render(job, dir, &mut cleanup, progress, extraction)?;
 
     let _mutation = lock(&dir.join("mutate.lock"))?;
     if cancelled(dir) {
@@ -490,6 +495,7 @@ fn render(
     dir: &Path,
     pending: &mut StagedOutput,
     progress: &Progress,
+    extraction: &str,
 ) -> Result<(), String> {
     let transcript =
         File::create_new(pending.path.join("transcript.txt")).map_err(|e| e.to_string())?;
@@ -506,7 +512,7 @@ fn render(
         "model_revision": job.scope.model_revision,
         "source": job.scope.input,
         "source_sha256": job.scope.sha256,
-        "audio_extraction": "windows-media-foundation-first-audio-pcm16-mono-16000-v1",
+        "audio_extraction": extraction,
         "transcription_windowing": "whisper-timed-boundary-overlap-v1",
         "sample_rate": SAMPLE_RATE,
         "source_frames": progress.processed_frames,

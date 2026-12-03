@@ -2,6 +2,7 @@
 
 pub(super) const RATE: usize = 48_000;
 pub(super) const CHUNK: usize = 4 * RATE;
+const FIRST_PASS: usize = CHUNK / 2;
 const PRE: usize = 160 * RATE / 1000;
 const POST: usize = 240 * RATE / 1000;
 #[derive(Debug)]
@@ -24,6 +25,7 @@ pub(super) struct Source {
     gate: bool,
     first: u64,
     samples: Vec<i16>,
+    sampled_prefix: bool,
     previous_tail_has_signal: bool,
     pending_zero: Option<u64>,
 }
@@ -36,9 +38,28 @@ impl Source {
             gate,
             first,
             samples: Vec::new(),
+            sampled_prefix: false,
             previous_tail_has_signal: false,
             pending_zero: None,
         }
+    }
+
+    /// Offer only the leading two seconds of this still-open core. The final
+    /// pass owns the original samples, including anything received afterwards.
+    pub fn take_prefix(&mut self) -> Option<(u64, &[i16])> {
+        if self.sampled_prefix || self.samples.len() < FIRST_PASS {
+            return None;
+        }
+        self.sampled_prefix = true;
+        let prefix = &self.samples[..FIRST_PASS];
+        prefix
+            .iter()
+            .any(|&s| s != 0)
+            .then_some((self.first, prefix))
+    }
+
+    pub fn growing(&self, first: u64) -> bool {
+        !self.samples.is_empty() && self.first == first
     }
 
     fn flush(&mut self, out: &mut Vec<Piece>) {
@@ -89,6 +110,7 @@ impl Source {
         while !samples.is_empty() {
             if self.samples.is_empty() {
                 self.first = first;
+                self.sampled_prefix = false;
                 self.samples.reserve_exact(CHUNK);
             }
             debug_assert_eq!(self.first + self.samples.len() as u64, first);
@@ -153,6 +175,47 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prefix_is_offered_once_without_consuming_or_bridging_pcm() {
+        let mut source = Source::new(1, 19, false);
+        let mut pieces = Vec::new();
+        let start = 19;
+        source
+            .audio(start, &vec![-17; FIRST_PASS - 1], &mut pieces)
+            .unwrap();
+        assert!(source.take_prefix().is_none());
+        source
+            .audio(start + FIRST_PASS as u64 - 2, &[-17, 31], &mut pieces)
+            .unwrap();
+        let (origin, prefix) = source.take_prefix().unwrap();
+        assert_eq!(
+            (origin, prefix.len(), prefix[FIRST_PASS - 1]),
+            (start, FIRST_PASS, 31)
+        );
+        assert!(source.take_prefix().is_none());
+
+        let hole = start + FIRST_PASS as u64;
+        source
+            .audio(hole + 7, &vec![0; FIRST_PASS], &mut pieces)
+            .unwrap();
+        assert!(!source.growing(start));
+        assert!(source.take_prefix().is_none());
+        assert!(
+            matches!(&pieces[..], [Piece { first, end, content: Content::Audio(pcm), .. }, Piece { content: Content::Gap(_), .. }]
+            if *first == start && *end == hole && pcm[..FIRST_PASS - 1].iter().all(|&s| s == -17) && pcm[FIRST_PASS - 1] == 31)
+        );
+        source.seal(&mut pieces);
+        assert!(!source.growing(hole + 7));
+        let restart = hole + 7 + FIRST_PASS as u64;
+        source
+            .audio(restart, &vec![23; FIRST_PASS + 3], &mut pieces)
+            .unwrap();
+        let (origin, prefix) = source.take_prefix().unwrap();
+        assert_eq!(origin, restart);
+        assert_eq!(prefix.len(), FIRST_PASS);
+        assert!(prefix.iter().all(|&s| s == 23));
+    }
     #[test]
     fn explicit_loss_does_not_reclassify_an_earlier_unreported_hole() {
         let mut s = Source::new(0, 10, false);

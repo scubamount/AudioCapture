@@ -5,7 +5,6 @@ from contextlib import ExitStack
 import ctypes
 from ctypes import wintypes
 import json
-import os
 from pathlib import Path
 import shutil
 import statistics
@@ -14,18 +13,21 @@ import time
 
 import psutil
 
+from test_archive_ui import ArchiveDesktop
 from test_live_performance import MIB, digest, sample, summarize, tone_peak, write_json
 from test_live_ui_latency import (
-    LB_GETCOUNT, LB_GETTEXT, LB_SETSEL, Native, PROCESS_LIST, SELECT_PROGRAMS,
-    START, WM_CLOSE, WM_COMMAND, until,
+    LB_GETCOUNT, LB_GETTEXT, LB_SETSEL, LIVE, LIVE_AUDIO, LIVE_STOP, LIVE_TEXT, PROCESS_LIST,
+    WM_CLOSE, WM_COMMAND, approve_live, private_package, select_sources, set_checkbox, until,
 )
+from test_local_mp4 import create_profile
 
 
-def fixture_source(api, window, pid, baseline):
-    if not baseline:
-        api.button(window, SELECT_PROGRAMS)
+LEGACY_START, LEGACY_STOP = 134, 136  # v2.0.0 only
+
+
+def legacy_source(api, window, pid):
     listing = api.control(window, PROCESS_LIST)
-    until("visible source list", lambda: api.user.IsWindowVisible(listing))
+    until("visible source list", lambda: api.shown(listing))
     api.button(window, 108)  # Refresh
 
     def find_player():
@@ -40,8 +42,6 @@ def fixture_source(api, window, pid, baseline):
     api.send(listing, LB_SETSEL, 0, -1)
     assert api.send(listing, LB_SETSEL, 1, chosen - 1) == 0
     api.send(window, WM_COMMAND, PROCESS_LIST | (1 << 16), listing)
-    if not baseline:
-        api.button(window, SELECT_PROGRAMS)
 
 
 def sample_phase(subject, seconds):
@@ -78,12 +78,14 @@ def validate_tracks(recorded, count):
 
 def run(api, executable, ffplay, folder, baseline, seconds, warm_restart):
     folder.mkdir()
-    local, home, temp, recorded = [folder / n for n in ("local", "home", "temp", "recordings")]
-    for directory in [local, home, temp, recorded]:
-        directory.mkdir()
-    env = dict(os.environ, LOCALAPPDATA=str(local), USERPROFILE=str(home), TMP=str(temp), TEMP=str(temp))
-    prefs = local / "AudioCaptureRust" / "settings.json"
+    _, env = create_profile(folder / "profile")
+    recorded = folder / "recordings"
+    recorded.mkdir()
+    prefs = Path(env["LOCALAPPDATA"]) / "AudioCaptureRust" / "settings.json"
     prefs.parent.mkdir()
+    if not baseline:
+        executable = private_package(folder / "private package", executable)
+    start, stop = (LEGACY_START, LEGACY_STOP) if baseline else (LIVE, LIVE_STOP)
     prefs.write_text(json.dumps({"version": 1, "settings": {
         "folder": str(recorded), "format": "opus", "opus_kbps": 32, "channels": 1,
         "separate": True, "mixed": False, "skip_silence": False, "active_only": True,
@@ -98,19 +100,33 @@ def run(api, executable, ffplay, folder, baseline, seconds, warm_restart):
         time.sleep(2)  # Allow WASAPI to create the renderer's audio session.
         recorder = stack.enter_context(api.process(executable, name, env, folder))
         window = until("recorder window", lambda: api.window(desktop, recorder.pid, "Audio Capture"))
+        if not baseline:
+            api.navigate(window, "Transcribe")
         api.checked(api.user.SetWindowPos(window, None, 14, 14, 900, 700, 0x14))
-        fixture_source(api, window, player.pid, baseline)
-        api.button(window, START)
-        until("first recording", lambda: list(recorded.glob("*.opus")))
+        if baseline:
+            legacy_source(api, window, player.pid)
+        else:
+            select_sources(api, window, [player.pid], ffplay)
+            set_checkbox(api, api.control(window, LIVE_TEXT), False)
+            set_checkbox(api, api.control(window, LIVE_AUDIO), True)
+
+        def start_recording():
+            if not baseline:
+                assert api.read_text(api.control(window, start)) == "Start recording"
+                approve_live(api, window)
+            api.button(window, start)
+
+        start_recording()
+        active_tracks = "*.opus" if baseline else "*.opus.part"
+        first, = until("first recording", lambda: list(recorded.glob(active_tracks)))
         subject = psutil.Process(recorder.pid)
         phases = {key: sample_phase(subject, seconds) for key in ["cold", "steady"]}
-        stop = 136 if baseline else START
         api.button(window, stop)
         time.sleep(1)
         phases["stopped"] = sample_phase(subject, seconds)
         if warm_restart:
-            api.button(window, START)
-            until("second recording", lambda: len(list(recorded.glob("*.opus"))) == 2)
+            start_recording()
+            until("second recording", lambda: set(recorded.glob(active_tracks)) - {first})
             phases["warm_restart"] = sample_phase(subject, seconds)
             api.button(window, stop)
             time.sleep(0.6)
@@ -125,7 +141,10 @@ def run(api, executable, ffplay, folder, baseline, seconds, warm_restart):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True, help="v2.0.0 audio-capture.exe")
+    comparison = parser.add_mutually_exclusive_group(required=True)
+    comparison.add_argument("--baseline", type=Path, help="v2.0.0 audio-capture.exe for paired measurements")
+    comparison.add_argument("--candidate-only", action="store_true",
+                            help="Exercise the candidate's cold and warm recording; do not report a comparison")
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="New private results directory")
     parser.add_argument("--pairs", type=int, default=5)
@@ -133,15 +152,22 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.pairs <= 100 or not 2 <= args.phase_seconds <= 600:
         parser.error("Use 1–100 pairs and 2–600 seconds per phase")
-    executables = {"baseline": args.baseline.resolve(strict=True), "candidate": args.candidate.resolve(strict=True)}
+    candidate = args.candidate.resolve(strict=True)
     ffplay = shutil.which("ffplay")
     if not ffplay or not shutil.which("ffmpeg"):
         parser.error("FFmpeg and ffplay must be on PATH")
+    ffplay = Path(ffplay).resolve(strict=True)  # The source list names the executable, not its PATH link.
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
-    api = Native()
+    api = ArchiveDesktop()
     api.bind(api.user, "SetWindowPos", wintypes.BOOL, wintypes.HWND, wintypes.HWND, ctypes.c_int,
              ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT)
+    if args.candidate_only:
+        measured = run(api, candidate, ffplay, root / "candidate", False, args.phase_seconds, True)
+        write_json(root / "result.json", {"candidate_sha256": digest(candidate), "candidate": measured})
+        print("Candidate recording and warm restart passed; no baseline comparison was made.")
+        return
+    executables = {"baseline": args.baseline.resolve(strict=True), "candidate": candidate}
     result = {"sha256": {k: digest(v) for k, v in executables.items()}, "pairs": []}
     cpu_changes, peak_changes = [], []
     for pair in range(args.pairs):
