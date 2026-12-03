@@ -82,10 +82,12 @@ jobs:
         # Keep registry and profile paths out of the shipped executables, as the local
         # packager does; without this a dependency's source path can be embedded anyway.
         run: |
+          $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
           $flags = @(
             '-C', 'target-feature=+crt-static',
-            '--remap-path-prefix', (Resolve-Path "$env:USERPROFILE\.cargo").Path + '=cargo',
-            '--remap-path-prefix', (Resolve-Path "$env:RUSTUP_HOME").Path + '=toolchain',
+            '--remap-path-prefix', (Resolve-Path $cargo).Path + '=cargo',
+            '--remap-path-prefix', (Resolve-Path $rustup).Path + '=toolchain',
             '--remap-path-prefix', (Resolve-Path $env:GITHUB_WORKSPACE).Path + '=build'
           )
           "CARGO_ENCODED_RUSTFLAGS=$($flags -join [char]31)" >> $env:GITHUB_ENV
