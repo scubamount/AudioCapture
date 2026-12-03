@@ -24,9 +24,6 @@ jobs:
         working-directory: rust
     env:
       CMAKE_GENERATOR: Visual Studio 17 2022
-    outputs:
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
-      commit: ${{ steps.version.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,18 +33,6 @@ jobs:
           rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup override set stable-x86_64-pc-windows-msvc
-      - name: Check package version and tag
-        id: version
-        run: |
-          $metadata = cargo metadata --locked --offline --no-deps --format-version 1 | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $version = ($metadata.packages | Where-Object name -eq 'audio-capture').version
-          if (!$version) { throw 'Cargo did not return the audio-capture package version.' }
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
-            throw "Expected the tag v$version for this Cargo package."
-          }
-          "PACKAGE_VERSION=$version" >> $env:GITHUB_ENV
-          "commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
       - name: Check formatting
         run: cargo fmt -- --check
       - name: Check benchmark data and charts
@@ -96,6 +81,57 @@ jobs:
         run: cargo fetch --locked
       - name: Run Windows tests
         run: cargo test --locked --offline --release
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: rust
+    env:
+      CMAKE_GENERATOR: Visual Studio 17 2022
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare Rust
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup override set stable-x86_64-pc-windows-msvc
+      - name: Check package version and tag
+        id: version
+        run: |
+          $metadata = cargo metadata --locked --offline --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ($metadata.packages | Where-Object name -eq 'audio-capture').version
+          if (!$version) { throw 'Cargo did not return the audio-capture package version.' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Expected the tag v$version for this Cargo package."
+          }
+          "PACKAGE_VERSION=$version" >> $env:GITHUB_ENV
+          "commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+      - name: Prepare the release build settings
+        # Keep registry and profile paths out of the shipped executables, as the local
+        # packager does; without this a dependency's source path can be embedded anyway.
+        run: |
+          $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+          $toCargo = '--remap-path-prefix' + [char]61 + (Resolve-Path $cargo).Path + '=cargo'
+          $toToolchain = '--remap-path-prefix' + [char]61 + (Resolve-Path $rustup).Path + '=toolchain'
+          $toBuild = '--remap-path-prefix' + [char]61 + (Resolve-Path $env:GITHUB_WORKSPACE).Path + '=build'
+          # A crate can also record a temporary build folder under the runner's profile.
+          $toProfile = '--remap-path-prefix' + [char]61 + (Resolve-Path $env:USERPROFILE).Path + '=profile'
+          $flags = @('-C', 'target-feature=+crt-static', $toCargo, $toToolchain, $toBuild, $toProfile)
+          "CARGO_ENCODED_RUSTFLAGS=$($flags -join $([char]31))" >> $env:GITHUB_ENV
+          "_CL_=/MT" >> $env:GITHUB_ENV
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
       - name: Build the portable ZIP
         run: python -B tools/package.py --output "$env:RUNNER_TEMP/dist/AudioCapture-Rust-Windows-x64.zip"
       - name: Verify the public ZIP and write its checksum
@@ -135,7 +171,7 @@ jobs:
           compression-level: 0
 
   publish:
-    needs: windows
+    needs: release
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -147,7 +183,7 @@ jobs:
           ref: ${{ needs.windows.outputs.commit }}
           sparse-checkout: docs/releases
           persist-credentials: false
-      - name: Download the artifact from the Windows job
+      - name: Download the artifact from the release job
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.windows.outputs.artifact_id }}
