@@ -84,12 +84,10 @@ jobs:
         run: |
           $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
           $rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
-          $flags = @(
-            '-C', 'target-feature=+crt-static',
-            '--remap-path-prefix=' + (Resolve-Path $cargo).Path + '=cargo',
-            '--remap-path-prefix=' + (Resolve-Path $rustup).Path + '=toolchain',
-            '--remap-path-prefix=' + (Resolve-Path $env:GITHUB_WORKSPACE).Path + '=build'
-          )
+          $toCargo = '--remap-path-prefix' + [char]61 + (Resolve-Path $cargo).Path + '=cargo'
+          $toToolchain = '--remap-path-prefix' + [char]61 + (Resolve-Path $rustup).Path + '=toolchain'
+          $toBuild = '--remap-path-prefix' + [char]61 + (Resolve-Path $env:GITHUB_WORKSPACE).Path + '=build'
+          $flags = @('-C', 'target-feature=+crt-static', $toCargo, $toToolchain, $toBuild)
           "CARGO_ENCODED_RUSTFLAGS=$($flags -join $([char]31))" >> $env:GITHUB_ENV
           "_CL_=/MT" >> $env:GITHUB_ENV
       - name: Fetch locked dependencies
