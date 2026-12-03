@@ -78,6 +78,18 @@ jobs:
           $encoders = & "$bin/ffmpeg.exe" -hide_banner -encoders
           if ($LASTEXITCODE -ne 0 -or !($encoders -match '\blibopus\b')) { throw 'FFmpeg must include libopus.' }
           $bin >> $env:GITHUB_PATH
+      - name: Prepare the release build settings
+        # Keep registry and profile paths out of the shipped executables, as the local
+        # packager does; without this a dependency's source path can be embedded anyway.
+        run: |
+          $flags = @(
+            '-C', 'target-feature=+crt-static',
+            '--remap-path-prefix', (Resolve-Path "$env:USERPROFILE\.cargo").Path + '=cargo',
+            '--remap-path-prefix', (Resolve-Path "$env:RUSTUP_HOME").Path + '=toolchain',
+            '--remap-path-prefix', (Resolve-Path $env:GITHUB_WORKSPACE).Path + '=build'
+          )
+          "CARGO_ENCODED_RUSTFLAGS=$($flags -join [char]31)" >> $env:GITHUB_ENV
+          "_CL_=/MT" >> $env:GITHUB_ENV
       - name: Fetch locked dependencies
         run: cargo fetch --locked
       - name: Run Windows tests
