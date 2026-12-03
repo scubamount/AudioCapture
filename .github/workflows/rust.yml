@@ -119,6 +119,22 @@ jobs:
           }
           "PACKAGE_VERSION=$version" >> $env:GITHUB_ENV
           "commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+      - name: Prepare FFmpeg for codec and chunk tests
+        run: |
+          $name = 'ffmpeg-9.1-essentials_build'
+          $archive = Join-Path $env:RUNNER_TEMP "$name.7z"
+          Invoke-WebRequest "https://github.com/GyanD/codexffmpeg/releases/download/9.1/$name.7z" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c') {
+            throw 'FFmpeg download checksum mismatch.'
+          }
+          7z x $archive "-o$env:RUNNER_TEMP" -bso0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = Join-Path $env:RUNNER_TEMP "$name/bin"
+          & "$bin/ffprobe.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $encoders = & "$bin/ffmpeg.exe" -hide_banner -encoders
+          if ($LASTEXITCODE -ne 0 -or !($encoders -match '\blibopus\b')) { throw 'FFmpeg must include libopus.' }
+          $bin >> $env:GITHUB_PATH
       - name: Prepare the release build settings
         # Keep registry and profile paths out of the shipped executables, as the local
         # packager does; without this a dependency's source path can be embedded anyway.
