@@ -49,7 +49,7 @@ jobs:
           "PACKAGE_VERSION=$version" >> $env:GITHUB_ENV
           "commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: cargo fmt -- --check
       - name: Check benchmark data and charts
         working-directory: .
         run: python -B docs/benchmarks/generate.py --check

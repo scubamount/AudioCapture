@@ -6,6 +6,10 @@ default-run = "audio-capture"
 publish = false
 description = "Windows process and microphone audio recorder"
 
+# The Alkove SDK is vendored unmodified from upstream and keeps its own formatting.
+[workspace]
+exclude = ["vendor/alkove"]
+
 [features]
 default = []
 native-speech = ["dep:sherpa-onnx"]
