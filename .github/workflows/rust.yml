@@ -197,20 +197,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.windows.outputs.commit }}
+          ref: ${{ needs.release.outputs.commit }}
           sparse-checkout: docs/releases
           persist-credentials: false
       - name: Download the artifact from the release job
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.windows.outputs.artifact_id }}
+          artifact-ids: ${{ needs.release.outputs.artifact_id }}
           path: dist
           digest-mismatch: error
       - name: Verify and publish the release
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
-          TESTED_COMMIT: ${{ needs.windows.outputs.commit }}
+          TESTED_COMMIT: ${{ needs.release.outputs.commit }}
         shell: bash
         run: |
           set -euo pipefail
