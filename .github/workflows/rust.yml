@@ -24,6 +24,10 @@ jobs:
         working-directory: rust
     env:
       CMAKE_GENERATOR: Visual Studio 17 2022
+      # Dependency sources stay under a neutral build directory, never the runner's
+      # profile: some bundled C code records its own source path in the binaries.
+      CARGO_HOME: D:\cargo
+      CARGO_TARGET_DIR: D:\target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,6 +96,10 @@ jobs:
         working-directory: rust
     env:
       CMAKE_GENERATOR: Visual Studio 17 2022
+      # Dependency sources stay under a neutral build directory, never the runner's
+      # profile: some bundled C code records its own source path in the binaries.
+      CARGO_HOME: D:\cargo
+      CARGO_TARGET_DIR: D:\target
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       commit: ${{ steps.version.outputs.commit }}
