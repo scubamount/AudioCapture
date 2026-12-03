@@ -176,7 +176,7 @@ class PackagingTests(unittest.TestCase):
             entries = {name: archive.read(name) for name in archive.namelist()}
         for prefix in (b"MZ", b"MZ!"):
             with self.subTest(offset=len(prefix)):
-                path = "/".join(("X:", "uSeRs", "fixture", "codec.c"))
+                path = "/".join(("X:", "uSeRs", "someone-else", "codec.c"))
                 entries["archive.exe"] = prefix + path.encode("utf-16le")
                 saved = self.root / f"readback-{len(prefix)}.zip"
                 with zipfile.ZipFile(saved, "x") as archive:
@@ -214,7 +214,7 @@ class PackagingTests(unittest.TestCase):
         for name in packager.BINARIES:
             for encoding in ("ascii", "utf-16le"):
                 with self.subTest(binary=name, encoding=encoding):
-                    root = "X:" + "\\" + "Users" + "\\" + "fixture" + "\\"
+                    root = "X:" + "\\" + "Users" + "\\" + "someone-else" + "\\"
                     path = root + "library.c"
                     output = self.output.with_name(f"{name}-{encoding}.zip")
                     inputs = {bin_name: self.root / f"{bin_name}-{encoding}.exe" for bin_name in packager.BINARIES}
@@ -224,6 +224,12 @@ class PackagingTests(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, "profile path"):
                             self.run_main(output)
                     self.assertFalse(output.exists())
+
+    def test_accepts_the_builders_own_profile_in_a_packaged_executable(self):
+        own = os.environ.get("USERPROFILE") or "C:\\Users\\runner"
+        path = own.replace("\\", "/") + "/.cargo/registry/opus.c"
+        with patch.dict(os.environ, {"USERPROFILE": own}):
+            packager.check_binary_profile_path("audio-capture.exe", b"MZ!" + path.encode())
 
     def test_rejects_source_change_during_build(self):
         for name in ("src/main.rs", "vendor/alkove/crates/engine/src/lib.rs",

@@ -77,9 +77,10 @@ def check_binary_profile_path(name, data):
     # Bundled C code can record its own source file name, which is normally the
     # builder's own profile. The builder's path is expected and carries nothing
     # personal; another user's path would publish someone else's folder names.
-    builder = os.environ.get("USERPROFILE", "")
-    mine_ascii = builder.lower().replace("\\", "/").encode("ascii") if builder else b""
-    for encoding in ("ascii",):
+    builder = os.environ.get("USERPROFILE", "").replace("\\", "/").rstrip("/").lower()
+    own = builder.encode("ascii") if builder else b""
+    own_wide = builder.encode("utf-16le") if builder else b""
+    for encoding, mine in (("ascii", own), ("utf-16le", own_wide)):
         paths = data.lower().replace(b"\\", b"/")
         needle = ":/users/".encode(encoding)
         start = 0
@@ -87,12 +88,14 @@ def check_binary_profile_path(name, data):
             at = paths.find(needle, start)
             if at < 0:
                 break
-            start = at + len(needle)
-            # The match starts at the drive colon, so compare from the drive letter.
-            head = paths[max(0, at - 1):]
-            own_char = mine_ascii + b"/"
-            if mine_ascii and (head == mine_ascii or head.startswith(own_char)):
-                continue
+            start = at + 1  # An ASCII and a UTF-16 copy can overlap by a byte.
+            # The match starts at the drive colon; the builder's path starts one
+            # character earlier, at the drive letter.
+            begin = at - 1 if at >= 1 else 0
+            if mine and paths[begin:begin + len(mine)] == mine:
+                after = begin + len(mine)
+                if after >= len(paths) or paths[after:after + 1] in (b"/", b"\x00/"[:1]):
+                    continue
             window = data[max(0, at - 80):at + 120]
             text = window.decode(encoding, "replace").replace("\x00", "")
             shown = "".join(char if " " <= char < "\x7f" else "." for char in text)
